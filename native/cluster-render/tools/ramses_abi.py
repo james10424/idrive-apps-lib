@@ -93,6 +93,11 @@ def check_imports(binary, symbols_path):
     for s in dynsym:
         if s['st_shndx'] != 'SHN_UNDEF' and s.name in exported and s['st_size'] != exported[s.name][1]:
             problems.append('copy of %s has size %d, library has %d' % (s.name, s['st_size'], exported[s.name][1]))
+    undef = {s.name.split('@', 1)[0] for s in dynsym if s['st_shndx'] == 'SHN_UNDEF' and s.name}
+    if 'pthread_cond_timedwait' in undef and 'pthread_condattr_setclock' not in undef:
+        problems.append(
+            'imports pthread_cond_timedwait without pthread_condattr_setclock '
+            '(std::condition_variable timed waits hang on the iDrive 7 unit\'s CLOCK_MONOTONIC libstdc++)')
     for p in problems:
         print('FAIL  ' + p)
     if problems:

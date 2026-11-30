@@ -217,6 +217,9 @@ private:
     std::vector<uint8_t> dirty_;       /* per canvas tile */
     std::vector<uint32_t> ranking_;    /* drawn sources' ids by draw order, as last composed */
     std::vector<Placed> placing_;      /* the quads place_composed() moved this tick */
+    std::vector<const Source *> drawn_scratch_;
+    std::vector<uint32_t> ranking_scratch_, was_scratch_, is_scratch_;
+    std::vector<ComposeSource> cs_scratch_;
     bool placed_now_ = false;
     /* Occlusion this tick: the canvas tiles a source shows, whether any
      * source had anything opaque above it, and the sources that had not. */

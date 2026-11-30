@@ -4,8 +4,12 @@
  * a RAMSES 27 participant (communication user ramses_user, 801 VERIFIED on
  * the car) whose built-in DCSM provider offers each target's scene to the
  * cluster (dcsm27_port.h). The provider has no file descriptor: its events
- * are dispatched every pass, and the loop wakes at least every
- * kDispatchMs. A target's scene goes once its offer has stopped
+ * are dispatched every pass, and while a content is offered or the service
+ * is not at rest (Service::at_rest) the loop wakes at least every
+ * kDispatchActiveMs during transitions or active updates, and every
+ * kDispatchSteadyMs in steady state. With nothing offered the cluster has nothing of ours to
+ * send, and a client's request wakes the loop on its socket. A target's
+ * scene goes once its offer has stopped
  * (graph_ramses27.h). Any crash on the unit restarts the head unit
  * (VERIFIED on the car), the teardown of RAMSES 27 included: once the
  * offers are stopped and the framework is disconnected, the process leaves
@@ -47,7 +51,8 @@ namespace crs {
 
 namespace {
 
-const int kDispatchMs = 20;
+const int kDispatchActiveMs = 20;
+const int kDispatchSteadyMs = 50;
 /* How long a stopping offer may take to be accepted at shutdown. */
 const int kStopMs = 1000;
 /* How often a failed connect is tried again. */
@@ -207,6 +212,7 @@ int start(const cld::Config &cfg, char **)
     std::string err;
     if (!service_config(cfg, 8, &sc, &err)) {
         log_error("%s", err.c_str());
+        cld::log_flush_file();
         _exit(1);
     }
 
@@ -218,6 +224,7 @@ int start(const cld::Config &cfg, char **)
     const int sig_fd = signalfd(-1, &sigs, SFD_CLOEXEC);
     if (sig_fd < 0) {
         log_error("signalfd: %s", strerror(errno));
+        cld::log_flush_file();
         _exit(1);
     }
 
@@ -228,6 +235,7 @@ int start(const cld::Config &cfg, char **)
     const uint32_t user = (uint32_t)cfg.num("ramses_user");
     if (enable_someip(&fwc, user) != ramses::StatusOK) {
         log_error("ramses: SOME/IP communication user %u refused", user);
+        cld::log_flush_file();
         _exit(1);
     }
     ramses::RamsesFramework framework(fwc);
@@ -235,6 +243,7 @@ int start(const cld::Config &cfg, char **)
     ramses::DcsmProvider *provider = framework.createDcsmProvider();
     if (!client || !provider) {
         log_error("ramses: no client or DCSM provider");
+        cld::log_flush_file();
         _exit(1);
     }
     /* A failed connect leaves the framework unconnected, to be tried again
@@ -244,14 +253,17 @@ int start(const cld::Config &cfg, char **)
             log_error("ramses: connect failed (communication user %u); trying again every %d s", user,
                       kConnectRetryMs / 1000);
         pollfd p{sig_fd, POLLIN, 0};
-        if (poll(&p, 1, kConnectRetryMs) > 0)
+        if (poll(&p, 1, kConnectRetryMs) > 0) {
+            cld::log_flush_file();
             _exit(0);
+        }
     }
     log_info("ramses: connected as communication user %u", user);
     Ramses27Gpu gpu(*client);
     if (!gpu.init(&err)) {
         log_error("ramses: %s", err.c_str());
         framework.disconnect();
+        cld::log_flush_file();
         _exit(1);
     }
 
@@ -265,6 +277,7 @@ int start(const cld::Config &cfg, char **)
     if (!service.start(&err)) {
         log_error("%s", err.c_str());
         framework.disconnect();
+        cld::log_flush_file();
         _exit(1);
     }
     port.on_availability(true, cld::now_ms());
@@ -279,7 +292,10 @@ int start(const cld::Config &cfg, char **)
         fds.push_back(pollfd{sig_fd, POLLIN, 0});
         const size_t first = service.poll_fds(&fds);
         const int timeout = service.timeout_ms(cld::now_ms());
-        const int n = poll(fds.data(), fds.size(), timeout < 0 ? kDispatchMs : std::min(timeout, kDispatchMs));
+        const bool quiet = port.idle() && service.at_rest();
+        const int dispatch_ms = (port.transitioning() || !service.at_rest()) ? kDispatchActiveMs : kDispatchSteadyMs;
+        const int n = poll(fds.data(), fds.size(),
+                           timeout < 0 ? dispatch_ms : quiet ? timeout : std::min(timeout, dispatch_ms));
         if (n < 0 && errno != EINTR)
             break;
         if (fds[0].revents & POLLIN)
@@ -293,13 +309,14 @@ int start(const cld::Config &cfg, char **)
     service.shutdown(cld::now_ms());
     port.dispatch(cld::now_ms());
     for (int64_t until = cld::now_ms() + kStopMs; port.stopping() && cld::now_ms() < until;) {
-        usleep(kDispatchMs * 1000);
+        usleep(kDispatchActiveMs * 1000);
         events.now = cld::now_ms();
         provider->dispatchEvents(events);
         port.dispatch(events.now);
     }
     framework.disconnect();
     log_info("stopped");
+    cld::log_flush_file();
     _exit(0);
 }
 

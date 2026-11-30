@@ -96,7 +96,7 @@ public:
      * from shown past the threshold and 0 where not, and left alone for the
      * others. Both are ignored when shown is null. */
     UploadPlan plan(const uint8_t *shown, const uint8_t *cur, int64_t now_ms, const uint8_t *hidden = nullptr,
-                    uint8_t *held = nullptr);
+                    uint8_t *held = nullptr, bool want_delta = true);
     size_t tiles() const { return (size_t)cols_ * rows_; }
     /* The texture was written whole: no tile is quiet. */
     void reset();
@@ -111,6 +111,7 @@ private:
     uint32_t w_, h_, bpp_, tile_w_, tile_h_, cols_, rows_, threshold_;
     int64_t settle_ms_;
     std::vector<int64_t> quiet_since_;   /* per tile; -1: equal to what is shown */
+    std::vector<size_t> open_runs_, next_runs_;
     uint32_t quiet_ = 0;                 /* tiles the last plan left quiet, hidden ones within the threshold included */
     int64_t settle_due_ms_ = -1;
 };

@@ -100,7 +100,12 @@ int main()
         for (uint32_t i = 0; i < 6; i++)
             order = order && q.pop(&p, 0) && id(p) == i && p.dropped == 0 && p.source == (i < 5 ? 1 : 2);
         ok("packets come out in order, with their sizes and sources", order && p.data.size() == 1400);
-        ok("an empty queue times out", !q.pop(&p, 10));
+        const int64_t t0 = PacketQueue::now_us();
+        ok("an empty queue with 0 ms timeout returns at once", !q.pop(&p, 0) && PacketQueue::now_us() - t0 < 50000);
+        const int64_t t1 = PacketQueue::now_us();
+        const bool got = q.pop(&p, 20);
+        const int64_t waited = PacketQueue::now_us() - t1;
+        ok("an empty queue times out on the monotonic clock", !got && waited >= 15000 && waited < 500000);
     }
     {
         /* 8 slots, 12 pushed: the 4 oldest go, and packet 4 says so. */
@@ -165,6 +170,14 @@ int main()
             popped = popped && q.pop(&p, 0);
         }
         ok("stream-sized ones keep their buffers", popped && q.held_bytes() >= 1400);
+        for (int i = 0; i < 1000; i++)
+            push_n(q, (uint32_t)i, 1, 1400, 1);
+        size_t drained = 0;
+        while (q.try_pop(&p))
+            drained++;
+        ok("freelist bounds steady-state held bytes across 4096 slots",
+           drained == 1000 && q.held_bytes() <= PacketQueue::kMaxFree * PacketQueue::kKeepBytes &&
+               q.held_bytes() >= 1400);
     }
     {
         /* Three 60 KB datagrams, then one of 150 KB that only fits once all

@@ -5,7 +5,9 @@
 #include <cmath>
 #include <cstring>
 
-#if defined(__SSE2__)
+#if defined(__SSSE3__)
+#include <tmmintrin.h>
+#elif defined(__SSE2__)
 #include <emmintrin.h>
 #endif
 
@@ -49,7 +51,11 @@ void pack_nv12_atlas(const uint8_t *y, size_t y_pitch, const uint8_t *uv, size_t
     uint8_t *cu = out + (size_t)h * w;
 #if defined(__SSE2__)
     const Round16 round(bits ? bits : 1);
+#if defined(__SSSE3__)
+    const __m128i shuf_uv = _mm_setr_epi8(0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15);
+#else
     const __m128i even = _mm_set1_epi16(0x00ff);
+#endif
 #endif
     for (uint32_t r = 0; r < h / 2; r++) {
         const uint8_t *s = uv + r * uv_pitch;
@@ -59,8 +65,15 @@ void pack_nv12_atlas(const uint8_t *y, size_t y_pitch, const uint8_t *uv, size_t
         for (; x + 16 <= cw; x += 16) {
             const __m128i a = _mm_loadu_si128(reinterpret_cast<const __m128i *>(s + 2 * x));
             const __m128i b = _mm_loadu_si128(reinterpret_cast<const __m128i *>(s + 2 * x + 16));
+#if defined(__SSSE3__)
+            const __m128i sa = _mm_shuffle_epi8(a, shuf_uv);
+            const __m128i sb = _mm_shuffle_epi8(b, shuf_uv);
+            __m128i u = _mm_unpacklo_epi64(sa, sb);
+            __m128i v = _mm_unpackhi_epi64(sa, sb);
+#else
             __m128i u = _mm_packus_epi16(_mm_and_si128(a, even), _mm_and_si128(b, even));
             __m128i v = _mm_packus_epi16(_mm_srli_epi16(a, 8), _mm_srli_epi16(b, 8));
+#endif
             if (bits) {
                 u = round(u);
                 v = round(v);
@@ -107,11 +120,13 @@ uniform float u_opacity;
 varying vec2 v_uv;
 void main() {
     vec2 l = v_uv * u_size;
-    float th = u_size.y * 1.5;
+    vec2 inv = 1.0 / vec2(u_size.x, u_size.y * 1.5);
     vec2 c = clamp(vec2(l.x * 0.5 + 0.25, l.y * 0.5), vec2(0.5), u_size * 0.5 - 0.5);
-    float y = texture2D(u_image, vec2(v_uv.x, clamp(l.y, 0.5, u_size.y - 0.5) / th)).r;
-    float u = texture2D(u_image, vec2(c.x / u_size.x, (u_size.y + c.y) / th)).r - 128.0 / 255.0;
-    float v = texture2D(u_image, vec2((u_size.x * 0.5 + c.x) / u_size.x, (u_size.y + c.y) / th)).r - 128.0 / 255.0;
+    float cx = c.x * inv.x;
+    float cy = (u_size.y + c.y) * inv.y;
+    float y = texture2D(u_image, vec2(v_uv.x, clamp(l.y, 0.5, u_size.y - 0.5) * inv.y)).r;
+    float u = texture2D(u_image, vec2(cx, cy)).r - 128.0 / 255.0;
+    float v = texture2D(u_image, vec2(0.5 + cx, cy)).r - 128.0 / 255.0;
     vec3 rgb = vec3(y + 1.402 * v, y - 0.344136 * u - 0.714136 * v, y + 1.772 * u);
     gl_FragColor = vec4(clamp(rgb, 0.0, 1.0), u_opacity);
 })";

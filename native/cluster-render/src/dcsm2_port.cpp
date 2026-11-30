@@ -13,8 +13,8 @@ namespace {
 
 const char *phase_name(int phase)
 {
-    static const char *const names[] = {"fetching", "mapping", "parked", "mapped", "refused", "lost"};
-    return phase >= 0 && phase < 6 ? names[phase] : "?";
+    static const char *const names[] = {"fetching", "mapping", "parked", "mapped", "refused", "lost", "kept"};
+    return phase >= 0 && phase < 7 ? names[phase] : "?";
 }
 
 std::string event_name(uint16_t event)
@@ -94,6 +94,31 @@ void Dcsm2Port::request(const TargetSpec &t)
     wire_->fetch(t.scene_id);
 }
 
+void Dcsm2Port::load(const TargetSpec &t)
+{
+    request(t);
+    contents_[t.scene_id].load = true;
+}
+
+bool Dcsm2Port::unmap(const TargetSpec &t)
+{
+    auto it = contents_.find(t.scene_id);
+    if (!up_ || it == contents_.end() || !it->second.fetched ||
+        (it->second.phase != Phase::Mapping && it->second.phase != Phase::Mapped && it->second.phase != Phase::Parked))
+        return false;
+    Content &c = it->second;
+    if (c.map_asked) {
+        unmaps_.push_back(Unmap{t.scene_id, 0});
+        wire_->unmap(t.scene_id);
+    }
+    c.phase = Phase::Kept;
+    c.map_asked = false;
+    c.accepted_ms = -1;
+    log_info("dcsm: content 0x%llx: unmapped from slot 0x%llx, kept fetched", (unsigned long long)t.scene_id,
+             (unsigned long long)c.spec.slot);
+    return true;
+}
+
 void Dcsm2Port::release(const TargetSpec &t)
 {
     auto it = contents_.find(t.scene_id);
@@ -113,6 +138,39 @@ void Dcsm2Port::release(const TargetSpec &t)
         p.removals += it->second.fetched;
     }
     contents_.erase(it);
+}
+
+bool Dcsm2Port::keep(const TargetSpec &t)
+{
+    auto it = contents_.find(t.scene_id);
+    if (!up_ || it == contents_.end() || !it->second.fetched || it->second.phase == Phase::Fetching ||
+        it->second.phase == Phase::Mapping)
+        return false;
+    Content &c = it->second;
+    c.phase = Phase::Kept;
+    c.map_asked = false;   /* the lock unmapped it */
+    c.accepted_ms = -1;
+    log_info("dcsm: content 0x%llx: unmapped by a lock of slot 0x%llx, kept fetched", (unsigned long long)t.scene_id,
+             (unsigned long long)c.spec.slot);
+    return true;
+}
+
+bool Dcsm2Port::remap(const TargetSpec &t, int64_t now_ms)
+{
+    auto it = contents_.find(t.scene_id);
+    if (!up_ || it == contents_.end() || it->second.phase != Phase::Kept || !it->second.fetched)
+        return false;
+    Content &c = it->second;
+    c.phase = Phase::Mapping;
+    c.map_asked = true;
+    c.accepted_ms = -1;
+    c.map_again = true;
+    c.map_repeats = 0;
+    c.map_ms = now_ms;
+    asked_[t.scene_id] = total_;
+    maps_.push_back(t.scene_id);
+    wire_->map(t.scene_id, c.spec.content_class, c.spec.slot);
+    return true;
 }
 
 void Dcsm2Port::take_over(const TargetSpec &, uint64_t content)
@@ -154,6 +212,7 @@ void Dcsm2Port::on_availability(bool up, int64_t now_ms)
     changed_ms_ = now_ms;
     table_.clear();
     table_ms_ = -1;
+    status_gen_++;
     asked_.clear();
     if (!up)
         subscribed_.clear();
@@ -172,6 +231,7 @@ void Dcsm2Port::on_availability(bool up, int64_t now_ms)
 void Dcsm2Port::on_reply(uint16_t method, bool ok, uint32_t status, const std::string &status_text, int64_t now_ms)
 {
     total_.replies++;
+    status_gen_++;
     if (method == dcsm::kReqUnmapContent) {
         Unmap u;
         if (!unmaps_.empty()) {
@@ -212,6 +272,8 @@ void Dcsm2Port::on_reply(uint16_t method, bool ok, uint32_t status, const std::s
         if (method == dcsm::kReqMapContent && it != contents_.end() && it->second.phase == Phase::Mapping &&
             it->second.accepted_ms < 0)
             it->second.accepted_ms = now_ms;
+        if (method == dcsm::kReqFetchContent && it != contents_.end() && it->second.phase == Phase::Fetching)
+            it->second.fetch_accepted = true;
         return;   /* the status event follows */
     }
     if (it == contents_.end())
@@ -232,6 +294,7 @@ void Dcsm2Port::on_reply(uint16_t method, bool ok, uint32_t status, const std::s
 void Dcsm2Port::on_fetch_status(uint64_t scene, uint32_t status, int64_t now_ms)
 {
     total_.fetch++;
+    status_gen_++;
     log_info("dcsm: content 0x%llx fetch status %u", (unsigned long long)scene, status);
     auto p = pending_.find(scene);
     if (p != pending_.end() && status == dcsm::E_FETCH_STATUS_REMOVED && p->second.removals > 0) {
@@ -253,9 +316,23 @@ void Dcsm2Port::on_fetch_status(uint64_t scene, uint32_t status, int64_t now_ms)
         return;
     Content &c = it->second;
     switch (status) {
+    case dcsm::E_FETCH_STATUS_FETCHING:
+        if (c.phase == Phase::Fetching)
+            c.fetch_accepted = true;
+        break;
     case dcsm::E_FETCH_STATUS_FETCHED:
         if (c.phase != Phase::Fetching)
             break;
+        if (c.load) {
+            c.phase = Phase::Kept;
+            c.fetched = true;
+            log_info("dcsm: content 0x%llx: fetched, kept unmapped", (unsigned long long)scene);
+            if (manager_)
+                manager_->on_fetched(scene, now_ms);
+            break;
+        }
+        if (manager_)
+            manager_->on_fetched(scene, now_ms);
         c.phase = Phase::Mapping;
         c.map_asked = true;
         c.fetched = true;
@@ -280,6 +357,8 @@ void Dcsm2Port::on_fetch_status(uint64_t scene, uint32_t status, int64_t now_ms)
                 manager_->on_lost(scene, "fetch removed", now_ms);
         } else if (c.phase == Phase::Fetching || c.phase == Phase::Mapping) {
             refuse(scene, c, Refusal::Transient, "fetch removed", now_ms);
+        } else if (c.phase == Phase::Kept && manager_) {
+            manager_->on_lost(scene, "fetch removed", now_ms);
         }
         break;
     default:
@@ -290,6 +369,7 @@ void Dcsm2Port::on_fetch_status(uint64_t scene, uint32_t status, int64_t now_ms)
 void Dcsm2Port::on_map_status(uint64_t scene, uint32_t initial, uint32_t final_, int64_t now_ms)
 {
     total_.map++;
+    status_gen_++;
     log_info("dcsm: content 0x%llx map status %u -> %u", (unsigned long long)scene, initial, final_);
     auto it = contents_.find(scene);
     if (it == contents_.end())
@@ -331,6 +411,8 @@ void Dcsm2Port::on_slots(const std::vector<SlotInfo> &slots, int64_t now_ms)
     slots_.swap(now);
     total_.slots++;
     table_ = slots;
+    if (table_ms_ < 0)
+        status_gen_++;
     table_ms_ = now_ms;
     if (manager_)
         manager_->on_slots(slots, now_ms);
@@ -339,6 +421,7 @@ void Dcsm2Port::on_slots(const std::vector<SlotInfo> &slots, int64_t now_ms)
 void Dcsm2Port::on_undecoded(uint16_t event, size_t length, const std::string &hex, int64_t now_ms)
 {
     total_.undecoded++;
+    status_gen_++;
     Undecoded &u = undecoded_[event];
     if (u.logged && now_ms - u.logged_ms < kUndecodedLogMs) {
         u.dropped++;
@@ -360,6 +443,7 @@ void Dcsm2Port::on_subscription(uint16_t event, uint16_t code, int64_t)
     if (it != subscribed_.end() && it->second == code)
         return;
     subscribed_[event] = code;
+    status_gen_++;
     if (code == 0)
         log_info("dcsm: subscription to %s: accepted", event_name(event).c_str());
     else
@@ -457,6 +541,18 @@ std::string Dcsm2Port::status_text(int64_t now_ms) const
         s += b;
     }
     return s;
+}
+
+std::string Dcsm2Port::status_state() const
+{
+    std::string s = changed_ms_ < 0 ? "none" : up_ ? "up" : "down";
+    for (const auto &kv : subscribed_)
+        s += "|" + std::to_string(kv.first) + ":" + std::to_string(kv.second);
+    char b[96];
+    std::snprintf(b, sizeof b, "|%llu,%llu,%llu,%llu|%d\n", (unsigned long long)total_.fetch,
+                  (unsigned long long)total_.map, (unsigned long long)total_.undecoded,
+                  (unsigned long long)total_.replies, table_ms_ >= 0 ? 1 : 0);
+    return s + b;
 }
 
 }  // namespace crs

@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Robert Nisipeanu
-/* aapd_locate.js — finds the four Android Auto edit sites (PATCH.md "Android
+/* aapd_locate.js — finds the five Android Auto edit sites (PATCH.md "Android
  * Auto") in an aapd build by code and data structure, in their stock or
  * patched form. Each site has to be found exactly once and pass every
- * cross-check; otherwise that edit carries ok:false and a short reason
- * naming what was not found. The functions are found by the name strings
+ * check; otherwise that edit carries ok:false and a short reason naming
+ * what was not found (a ready start not found is planned
+ * without). The functions are found by the name strings
  * their logging prologues load, function bounds come from the .eh_frame_hdr
  * search table, aapd's raw KI_KOMBI_VARIANT -> class mapping must be the
  * one the edits rely on, and a site a dynamic relocation would rewrite at
- * load is refused (carplay_locate.js's ELF reading). It only reads the
+ * load is not taken (carplay_locate.js's ELF reading). It only reads the
  * buffer.
  *
  * Each cross-check has a name (CHECKS); locate(buf, { off: [names] }) skips
@@ -36,26 +37,30 @@ var NAMES = {
     onNav: ['AlternateDisplays::onNewNavigationStatus(',
         /^void (?:\w+::)*AlternateDisplays::onNewNavigationStatus\(CINEMO_ANDROIDAUTO_NAVIGATION_STATUS\)$/, 'self-start: onNewNavigationStatus'],
     rs: ['AlternateDisplays::requestStream()', /^void (?:\w+::)*AlternateDisplays::requestStream\(\)$/, 'self-start: requestStream'],
-    cmd: ['AlternateDisplays::onStreamCommandChanged(',
-        /^void (?:\w+::)*AlternateDisplays::onStreamCommandChanged\(const (?:\w+::)*ProjectedModeStreamCommand&\)$/, 'self-start: onStreamCommandChanged'],
     received: ['Request Stream Command event received', /^Request Stream Command event received$/, 'self-start: request log'],
     already: ['Ignoring event. Already streaming', /^Ignoring event\. Already streaming\.\.\.$/, 'self-start: already-streaming log'],
-    /* not in every build: checked whenever a string names it */
-    ss: ['AlternateDisplays::setNaviStreamStatus(', /AlternateDisplays::setNaviStreamStatus\(/, 'self-start: setNaviStreamStatus'],
+    ready: ['AlternateDisplays::onAlternateVideoReady()', /^void (?:\w+::)*AlternateDisplays::onAlternateVideoReady\(\)$/, 'self-start: onAlternateVideoReady'],
+    endSession: ['AlternateDisplays::onEndSession()', /^void (?:\w+::)*AlternateDisplays::onEndSession\(\)$/, 'self-start: onEndSession'],
+    subscribe: ['AlternateDisplays::subscribeEvents()', /^void (?:\w+::)*AlternateDisplays::subscribeEvents\(\)$/, 'self-start: subscribeEvents'],
+    initAlt: ['Application::initAlternateDisplays()', /^void (?:\w+::)*Application::initAlternateDisplays\(\)$/, 'gate: initAlternateDisplays'],
 };
 var EDITS = ['gate', 'call', 'guard', 'screen'];
 /* The part of the patch each edit belongs to, for reasons. */
-var LABEL = { gate: 'gate', call: 'self-start', guard: 'self-start', screen: 'screen' };
+var LABEL = { gate: 'gate', call: 'self-start', guard: 'self-start', screen: 'screen', readystart: 'self-start' };
+/* Every site the patch in memory writes: the four edits an earlier release
+ * also wrote to the file, and the ready start. */
+var SITES = EDITS.concat(['readystart']);
 
 var CHECKS = [
     'name-once', 'name-one-function', 'name-at-entry',
     'conv-copy', 'conv-switch-once', 'conv-mapping',
     'getter-shared', 'getter-once', 'helper-arg',
     'helper-once', 'size-1', 'size-0', 'class0-shape', 'room', 'fall-through',
-    'gate-field', 'gate-flag', 'gate-once', 'gate-kept', 'gate-unique',
-    'near', 'rs-called', 'guard-once', 'guard-form', 'already-log', 'request-log', 'request-log-once',
-    'ss-call-once', 'ss-field', 'ss-field-once', 'streaming', 'mark', 'ss-name', 'onnav-once', 'arg-pointer', 'arg-frame',
+    'gate-field', 'gate-flag', 'gate-once', 'gate-kept', 'gate-unique', 'gate-gates-alt',
+    'guard-once', 'guard-form', 'guard-this', 'ready-flag', 'ready-subscribe', 'end-resets', 'guard-ready', 'already-log', 'request-log', 'request-log-once',
+    'ss-call-once', 'ss-field', 'ss-field-once', 'streaming', 'mark', 'onnav-once', 'arg-pointer', 'arg-frame',
     'status-unavailable', 'status-available',
+    'ready-frame', 'ready-this', 'ready-tail', 'ready-into',
     'reloc',
 ];
 var off = {};
@@ -293,18 +298,62 @@ function locateGate(im, str, refs, field) {
         if (c && c.field === field && (c.imm === 1 || c.imm === 2)) return fail('gate: variant compared outside secondVideoEnabled');
     }
     var body = hex(buf, g.at, 6);
-    return { ok: true, offset: g.at, len: 7, state: buf[g.at + 6] === 1 ? 'original' : 'patched', stock: body + '01', patched: body + '02' };
+    return { ok: true, offset: g.at, len: 7, state: buf[g.at + 6] === 1 ? 'original' : 'patched', stock: body + '01', patched: body + '02',
+             flag: on('gate-kept') ? buf.readUInt32LE(st + 2) : null };
+}
+
+/* `cmp byte [reg+disp32],0` (80 /7) with disp32 `flag` in [from, to). */
+function flagTests(buf, from, to, flag) {
+    return E.scan(buf, from, to, [0x80, null, flag & 0xff, (flag >>> 8) & 0xff, (flag >>> 16) & 0xff, flag >>> 24, 0])
+        .filter(function (q) { return (buf[q + 1] & 0xf8) === 0xb8 && (buf[q + 1] & 7) !== 4; });
+}
+
+/* The gate's kept result is the flag that turns the AlternateDisplays code
+ * on: initAlternateDisplays tests it before it builds the cluster display.
+ * Why not, or null. */
+function gateGatesAlt(im, str, refs, flag) {
+    var buf = im.buf, init = entryFunc(im, refs, str, 'initAlt');
+    if (init.err) return init.err;
+    return on('gate-gates-alt') && !flagTests(buf, init.off, init.end, flag).length ? 'gate: initAlternateDisplays does not test the gate\'s result' : null;
 }
 
 /* ---- Edit: selfstart (onNewNavigationStatus's call, requestStream's guard) */
 
-/* cmp dword [reg+A],2 ; je over the guard ; cmp dword [reg+B],2 */
+/* requestStream's opening test at `p`, 16 bytes, R its object register, L1
+ * the end of the 16 bytes:
+ *   cmp dword [R+A],2 ; je L1 ; cmp dword [R+B],2 ; je Ldo         (stock)
+ *   cmp byte [R+F],0  ; je L1 ; cmp dword [R+A],2 ; jne Ldo        (patched)
+ *   cmp dword [R+A],2 ; je L1 ; cmp dword [R+B],2 ; jmp Ldo ; nop  (outdated:
+ *                                     the patch of releases up to 0.10.10)
+ * A is the stream status, B the video focus mode, F the alternate display's
+ * ready flag. { form (original | patched | outdated | null: the opening
+ * test with another jump), r, a, b (null when patched), f (patched only),
+ * g (the jump's offset), ldo } or null. */
 function guardAt(buf, p) {
-    var r = buf[p + 1];
-    if (buf[p] !== 0x83 || (r & 0xf8) !== 0x78 || (r & 7) === 4 || buf[p + 3] !== 2 || buf[p + 4] !== 0x74 || buf[p + 5] !== 10 ||
-        buf[p + 6] !== 0x83 || buf[p + 7] !== r || buf[p + 9] !== 2 || buf[p + 2] === buf[p + 8]) return null;
-    return { a: buf[p + 2], b: buf[p + 8], g: p + 10, r: r & 7 };
+    var r = buf[p + 1], g = p + 10;
+    if ((r & 0xf8) !== 0x78 || (r & 7) === 4 || buf[p + 4] !== 0x74 || buf[p + 5] !== 10 || buf[p + 6] !== 0x83 || buf[p + 7] !== r || buf[p + 9] !== 2) return null;
+    var out = { p: p, r: r & 7, g: g, form: null, ldo: null };
+    if (buf[p] === 0x80 && buf[p + 3] === 0) {
+        if (buf[g] !== 0x0f || buf[g + 1] !== 0x85) return null;
+        out.form = 'patched'; out.f = buf[p + 2]; out.a = buf[p + 8]; out.b = null; out.ldo = rel32(buf, g + 2);
+        return out;
+    }
+    if (buf[p] !== 0x83 || buf[p + 3] !== 2 || buf[p + 2] === buf[p + 8]) return null;
+    out.a = buf[p + 2]; out.b = buf[p + 8];
+    if (buf[g] === 0xe9 && buf[g + 5] === 0x90) { out.form = 'outdated'; out.ldo = rel32(buf, g + 1); }
+    else if (buf[g] === 0x0f && (buf[g + 1] === 0x84 || !on('guard-form'))) { out.form = 'original'; out.ldo = rel32(buf, g + 2); }
+    return out;
 }
+
+/* `mov byte [reg+d8],v` (c6 /0) in fn: the d8 of each. */
+function byteStores(buf, fn, v) {
+    return E.scan(buf, fn.off, fn.end, [0xc6, null, null, v]).filter(function (q) { return (buf[q + 1] & 0xf8) === 0x40 && (buf[q + 1] & 7) !== 4; }).map(function (q) { return buf[q + 2]; });
+}
+/* `mov dword [reg+d8],v` (c7 /0) in [from, to): the d8 of each. */
+function dwordStores(buf, from, to, v) {
+    return E.scan(buf, from, to, [0xc7, null, null, v, 0, 0, 0]).filter(function (q) { return (buf[q + 1] & 0xf8) === 0x40 && (buf[q + 1] & 7) !== 4; }).map(function (q) { return buf[q + 2]; });
+}
+function h8(n) { return (n & 0xff).toString(16).replace(/^(.)$/, '0$1'); }
 
 /* A status argument built on the stack: its vtable stored at [rsp+B]
  * (`mov [rsp+B],rax`) and its value at [rsp+B+X], X where
@@ -343,32 +392,94 @@ function statusStores(buf, from, to, v, d) {
     return E.scan(buf, from, to, [0xc7, 0x44, 0x24, d === undefined ? null : d, v, 0, 0, 0]);
 }
 
-/* requestStream (called by onStreamCommandChanged) opens with
- *   cmp [this+A],2 ; je L1 ; cmp [this+B],2 ; je Ldo        (stock)
- *   cmp [this+A],2 ; je L1 ; cmp [this+B],2 ; jmp Ldo ; nop  (patched)
- * L1 logging that it is streaming already, Ldo logging the request and
- * calling setNaviStreamStatus(STREAMING), then setting B to 1.
- * setNaviStreamStatus (named so where the build has its name string) copies
- * the status argument's value into A. onNewNavigationStatus calls it
+/* ---- the ready start (in memory only) ------------------------------------ */
+
+/* onAlternateVideoReady sets the ready flag and subscribes to the car's
+ * stream commands, then returns. The ready start makes its end a tail jump
+ * to requestStream with its own `this`, so the cluster stream is asked for
+ * at the moment the phone has set its cluster display up, at every session,
+ * through requestStream's own test (the display ready, not streaming); the
+ * navigation status stays a second trigger. It rewrites the 23 bytes after
+ * the subscribeEvents call:
+ *   stock    mov rax,[rsp+8] ; xor rax,fs:[0x28] ; jne Lfail ; add rsp,0x18 ;
+ *            pop rbx ; pop rbp ; ret
+ *   patched  mov rdi,rbp ; add rsp,0x18 ; pop rbx ; pop rbp ;
+ *            jmp requestStream ; nop (7) ; nop (2)
+ * (the stack-protector check goes: it is what makes room for the jump).
+ * Checks:
+ *   ready-frame  the function opens push rbp ; mov rbp,rdi ; push rbx and
+ *                reserves 0x18 bytes: the frame the epilogue undoes, this
+ *                in rbp;
+ * The edit follows the one store of the ready flag ([rbp+F] = 1,
+ * ready-flag), a 3-byte move and a call (subscribeEvents, ready-subscribe):
+ *   ready-this   that move is rdi = rbp (its own this);
+ *   ready-tail   the 23 bytes after that call are the stock or the patched
+ *                form, the stock jne landing on the call right after them
+ *                (the stack-check failure);
+ *   ready-into   no branch lands on or inside them.
+ * The plan writes nothing at a ready start that fails any of them: it is
+ * planned without it, as for a build that lacks it. */
+var READY_STOCK = '488b442408' + '644833042528000000' + '7507' + '4883c418' + '5b5dc3', READY_LEN = 23;
+function readyStart(im, ready, F, rs) {
+    var buf = im.buf;
+    if (on('ready-frame') && !(buf.toString('hex', ready.off, ready.off + 5) === '554889fd53' &&
+        E.scan(buf, ready.off + 5, Math.min(ready.end, ready.off + 0x10), [0x48, 0x83, 0xec, 0x18]).length === 1))
+        return fail('self-start: onAlternateVideoReady\'s frame is not the one the ready start returns from');
+    var hits = E.scan(buf, ready.off, ready.end, [0xc6, 0x45, F, 0x01, null, null, null, 0xe8]), h = hits[0];
+    if (hits.length !== 1) return fail(count(hits, 'self-start: onAlternateVideoReady\'s call after its ready flag'));
+    if (on('ready-this') && buf.toString('hex', h + 4, h + 7) !== '4889ef') return fail('self-start: onAlternateVideoReady subscribes another object than its own');
+    var at = h + 12, cur = buf.toString('hex', at, at + READY_LEN);
+    var patched = '4889ef' + '4883c418' + '5b5d' + 'e9' + E.hex32(im.va(rs.off) - im.va(at + 14)) + '0f1f8000000000' + '6690';
+    var state = cur === READY_STOCK ? 'original' : cur === patched ? 'patched' : null;
+    if (!state && on('ready-tail')) return fail('self-start: onAlternateVideoReady ends neither as it ships nor as the ready start writes it');
+    if (on('ready-tail') && state === 'original' && buf[at + READY_LEN] !== 0xe8) return fail('self-start: onAlternateVideoReady\'s stack check fails elsewhere');
+    if (on('ready-into')) {
+        var into = im.branchesInto(at, at + READY_LEN - 1).filter(function (b) { return b.at < at || b.at >= at + READY_LEN; });
+        for (var p = ready.off; p + 2 <= ready.end; p++) {
+            if ((buf[p] === 0xeb || (buf[p] >= 0x70 && buf[p] <= 0x7f)) && (p < at || p >= at + READY_LEN)) {
+                var t = p + 2 + buf.readInt8(p + 1);
+                if (t >= at && t < at + READY_LEN) into.push({ at: p });
+            }
+        }
+        if (into.length) return fail('self-start: a branch lands on or inside onAlternateVideoReady\'s end (at 0x' + into[0].at.toString(16) + ')');
+    }
+    return { ok: true, offset: at, len: READY_LEN, state: state || 'original', stock: READY_STOCK, patched: patched };
+}
+
+/* requestStream opens with one of guardAt's forms, L1 logging that it is
+ * streaming already, Ldo logging the request and calling
+ * setNaviStreamStatus(STREAMING), then setting B to 1. setNaviStreamStatus
+ * copies the status argument's value into A. onNewNavigationStatus calls it
  * (stock) or requestStream (patched) once, in a tail the UNAVAILABLE status
  * falls into and the AVAILABLE one jumps to, both built in the argument the
  * call passes. */
 function locateSelfstart(im, str, refs) {
-    var buf = im.buf, rs = entryFunc(im, refs, str, 'rs'), onNav = entryFunc(im, refs, str, 'onNav'), cmd = entryFunc(im, refs, str, 'cmd');
-    var err = rs.err || onNav.err || cmd.err || str.received.err || str.already.err;
+    var buf = im.buf, rs = entryFunc(im, refs, str, 'rs'), onNav = entryFunc(im, refs, str, 'onNav');
+    var err = rs.err || onNav.err || str.received.err || str.already.err;
     if (err) return fail(err);
-    if (on('near') && Math.max(rs.off, onNav.off, cmd.off) - Math.min(rs.off, onNav.off, cmd.off) > NEAR) return fail('self-start: AlternateDisplays functions far apart');
-    if (on('rs-called') && !im.calls(cmd.off, cmd.end).some(function (c) { return c.to === rs.off; })) return fail('self-start: onStreamCommandChanged does not call requestStream');
     var gs = [];
     for (var p = rs.off; p + 16 <= Math.min(rs.end, rs.off + ENTRY); p++) { var x = guardAt(buf, p); if (x) gs.push(x); }
     var gd = one(gs, 'guard-once');
     if (!gd) return fail(count(gs, 'self-start: requestStream guard'));
-    var g = gd.g, ldo, gState;
-    if (buf[g] === 0xe9 && buf[g + 5] === 0x90) { ldo = rel32(buf, g + 1); gState = 'patched'; }
-    else if (buf[g] === 0x0f && (buf[g + 1] === 0x84 || !on('guard-form'))) { ldo = rel32(buf, g + 2); gState = 'original'; }
-    else return fail('self-start: requestStream guard is neither stock nor patched');
+    var g = gd.g, ldo = gd.ldo, gState = gd.form;
+    if (!gState) return fail('self-start: requestStream guard is neither stock nor patched');
+    /* R is requestStream's this: copied from rdi before the test. */
+    if (on('guard-this') && !E.scan(buf, rs.off, gd.p, [0x48, null, null]).some(function (q) {
+        return (buf[q + 1] === 0x89 && buf[q + 2] === (0xf8 | gd.r)) || (buf[q + 1] === 0x8b && buf[q + 2] === (0xc7 | gd.r << 3));
+    })) return fail('self-start: requestStream tests another object than its own');
+    /* The alternate display's ready flag F: onAlternateVideoReady sets it
+     * and subscribes to the car's stream commands, the only way stock
+     * requestStream is reached; onEndSession clears it with the stream
+     * status and puts the focus mode back to native (2). The patched test
+     * reads that flag, so requestStream goes ahead only while the phone's
+     * cluster display is set up. */
+    var ready = entryFunc(im, refs, str, 'ready'), endS = entryFunc(im, refs, str, 'endSession'), sub = entryFunc(im, refs, str, 'subscribe');
+    if (ready.err || endS.err || sub.err) return fail(ready.err || endS.err || sub.err);
+    var fs1 = byteStores(buf, ready, 1), F = one(fs1, 'ready-flag');
+    if (F === undefined) return fail(count(fs1, 'self-start: onAlternateVideoReady\'s ready flag'));
+    if (on('ready-subscribe') && !im.calls(ready.off, ready.end).some(function (c) { return c.to === sub.off; })) return fail('self-start: onAlternateVideoReady does not subscribe to the stream commands');
     function loads(s, from, to) { return refs[s.off].some(function (q) { return q >= from && q < to; }); }
-    if (on('already-log') && !loads(str.already, g + 6, ldo)) return fail('self-start: requestStream does not log streaming already');
+    if (on('already-log') && !loads(str.already, gd.p + 16, ldo)) return fail('self-start: requestStream does not log streaming already');
     var recvs = on('request-log') ? refs[str.received.off].filter(function (q) { return q >= ldo && q < rs.end; }) : [ldo];
     var recv = one(recvs, 'request-log-once');
     if (recv === undefined) return fail(recvs.length ? 'self-start: requestStream logs the request ' + recvs.length + ' times' : 'self-start: requestStream does not log the request');
@@ -392,12 +503,16 @@ function locateSelfstart(im, str, refs) {
         return fail('self-start: requestStream does not pass the STREAMING status it builds');
     if (on('arg-frame') && sv && !sameFrame(im, rs, [sv.v.q, sv.s], ssCall.at))
         return fail('self-start: requestStream builds STREAMING in another frame than the call\'s');
-    if (on('mark') && !E.scan(buf, ssCall.at + 5, Math.min(rs.end, ssCall.at + 0x30), [0xc7, 0x40 | gd.r, gd.b, 0x01, 0x00, 0x00, 0x00]).length)
-        return fail('self-start: requestStream does not mark the request');
-    if (on('ss-name') && !/not found$/.test(str.ss.err || '')) {
-        var named = entryFunc(im, refs, str, 'ss');
-        if (named.err || named.off !== ss) return fail(named.err || 'self-start: requestStream calls another function than setNaviStreamStatus');
-    }
+    /* After the call requestStream sets the focus mode B to projected (1).
+     * The patched form does not name B: there it is the one field set so
+     * that onEndSession sets to 2. */
+    var marked = E.scan(buf, ssCall.at + 5, Math.min(rs.end, ssCall.at + 0x30), [0xc7, 0x40 | gd.r, null, 0x01, 0x00, 0x00, 0x00]).map(function (q) { return buf[q + 2]; });
+    var endTwo = dwordStores(buf, endS.off, endS.end, 2);
+    var B = gd.b !== null ? gd.b : one(marked.filter(function (d) { return endTwo.indexOf(d) >= 0; }), 'mark');
+    if (on('mark') && (B === undefined || marked.indexOf(B) < 0)) return fail('self-start: requestStream does not mark the request');
+    if (on('end-resets') && (byteStores(buf, endS, 0).indexOf(F) < 0 || dwordStores(buf, endS.off, endS.end, 0).indexOf(gd.a) < 0 || endTwo.indexOf(B) < 0))
+        return fail('self-start: onEndSession does not reset the ready flag, the stream status and the focus mode requestStream tests');
+    if (on('guard-ready') && gState === 'patched' && gd.f !== F) return fail('self-start: requestStream tests another flag than the ready flag');
     var sites = im.calls(onNav.off, onNav.end).filter(function (c) { return c.to === ss || c.to === rs.off; });
     var site = one(sites, 'onnav-once');
     if (!site) return fail(count(sites, 'self-start: onNewNavigationStatus call'));
@@ -418,27 +533,30 @@ function locateSelfstart(im, str, refs) {
         return fail('self-start: onNewNavigationStatus builds its statuses in another frame than the call\'s');
     var next = im.va(at + 5);
     return {
+        ready: readyStart(im, ready, F, rs),
         call: { ok: true, offset: at, len: 5, state: site.to === ss ? 'original' : 'patched',
                 stock: 'e8' + E.hex32(im.va(ss) - next), patched: 'e8' + E.hex32(im.va(rs.off) - next),
                 onNav: onNav.off, requestStream: rs.off, setNaviStreamStatus: ss },
-        guard: { ok: true, offset: g, len: 6, state: gState,
-                 stock: '0f84' + E.hex32(im.va(ldo) - im.va(g + 6)), patched: 'e9' + E.hex32(im.va(ldo) - im.va(g + 5)) + '90' },
+        guard: { ok: true, offset: gd.p, len: 16, state: gState,
+                 stock: '83' + h8(0x78 | gd.r) + h8(gd.a) + '02740a83' + h8(0x78 | gd.r) + h8(B === undefined ? 0 : B) + '020f84' + E.hex32(im.va(ldo) - im.va(gd.p + 16)),
+                 patched: '80' + h8(0x78 | gd.r) + h8(F) + '00740a83' + h8(0x78 | gd.r) + h8(gd.a) + '020f85' + E.hex32(im.va(ldo) - im.va(gd.p + 16)),
+                 readyFlag: F },
     };
 }
 
 /* ---- the build ---------------------------------------------------------- */
 
-/* All four sites: { elf, reason, buildId, version, gate, call, guard,
- * screen, ok }, each edit { ok, reason } or { ok, offset, len, state
+/* All five sites: { elf, reason, buildId, version, gate, call, guard,
+ * screen, readystart, ok }, each { ok, reason } or { ok, offset, len, state
  * (original | patched), stock (hex, null when it cannot be told from the
- * patched form), patched (hex) }. ok is true when every edit was found.
+ * patched form), patched (hex) }. ok is true when every site was found.
  * opts.off: the CHECKS not to make. */
 function locate(buf, opts) {
     off = {};
     ((opts && opts.off) || []).forEach(function (c) { if (CHECKS.indexOf(c) < 0) throw new Error('no check ' + c); off[c] = true; });
     var elf = E.parseElf(buf), out = { elf: !!elf.load, buildId: null, version: null };
     if (!elf.load) {
-        EDITS.forEach(function (e) { out[e] = fail('not located'); });
+        SITES.forEach(function (e) { out[e] = fail('not located'); });
         out.ok = false;
         out.reason = elf.reason;
         return out;
@@ -452,7 +570,7 @@ function locate(buf, opts) {
     });
     var refs = E.leaRefs(im, offs);
     if (!im.starts.length) {
-        EDITS.forEach(function (e) { out[e] = fail(LABEL[e] + ': no function table'); });
+        EDITS.concat(['readystart']).forEach(function (e) { out[e] = fail(LABEL[e] + ': no function table'); });
     } else {
         var vm = variantMapping(im, str, refs), sc = vm ? { err: vm } : locateScreen(im, str, refs);
         out.screen = sc.err ? fail(sc.err) : { ok: true, offset: sc.site.off, len: sc.site.len, state: sc.site.state, stock: sc.site.stock, patched: sc.site.patched };
@@ -461,16 +579,19 @@ function locate(buf, opts) {
         var ssr = locateSelfstart(im, str, refs);
         out.call = ssr.ok === false ? ssr : ssr.call;
         out.guard = ssr.ok === false ? ssr : ssr.guard;
+        out.readystart = ssr.ok === false ? ssr : ssr.ready;
+        var gg = out.gate.ok && out.gate.flag !== null ? gateGatesAlt(im, str, refs, out.gate.flag) : null;
+        if (gg) out.gate = fail(gg);
     }
-    var hit = on('reloc') ? E.relocated(im, EDITS.filter(function (e) { return out[e].ok; }).map(function (e) { return [e, out[e].offset, out[e].len]; }))
+    var hit = on('reloc') ? E.relocated(im, SITES.filter(function (e) { return out[e].ok; }).map(function (e) { return [e, out[e].offset, out[e].len]; }))
         : { all: null, edits: [] };
-    EDITS.forEach(function (e) {
+    SITES.forEach(function (e) {
         if (out[e].ok && (hit.all || hit.edits.indexOf(e) >= 0)) out[e] = fail(LABEL[e] + ': ' + (hit.all || 'a dynamic relocation over the edit'));
     });
-    var failed = EDITS.filter(function (e) { return !out[e].ok; }).map(function (e) { return out[e].reason; });
+    var failed = SITES.filter(function (e) { return !out[e].ok; }).map(function (e) { return out[e].reason; });
     out.ok = failed.length === 0;
     if (failed.length) out.reason = failed.filter(function (r, i) { return failed.indexOf(r) === i; }).join('; ');
     return out;
 }
 
-module.exports = { locate: locate, EDITS: EDITS, CHECKS: CHECKS };
+module.exports = { locate: locate, EDITS: EDITS, SITES: SITES, CHECKS: CHECKS };

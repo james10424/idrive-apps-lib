@@ -131,31 +131,48 @@ function busctlRunner(bin) {
     };
 }
 
-/* cb(err, mhz): the frequency of the P2P group on iface, from wpa_supplicant. */
-function readFreq(iface, run, cb) {
-    function get(obj, intf, prop, next) {
+/* cb(err, mhz): the frequency of the P2P group on iface, from wpa_supplicant.
+ * When cache ({ iface, path }) holds a cached interface object path for iface,
+ * queries Group and Frequency directly and re-walks Interfaces on error. */
+function readFreq(iface, run, cb, cache) {
+    function get(obj, intf, prop, onErr, next) {
         run(['get-property', SVC, obj, intf, prop], function (err, out) {
             var v = err ? null : parseValue(out);
-            if (v === null) { cb(new Error(prop + ' of ' + obj + ' unreadable' + (err ? ': ' + String(err.message).split('\n')[0] : ''))); return; }
+            if (v === null) { onErr(new Error(prop + ' of ' + obj + ' unreadable' + (err ? ': ' + String(err.message).split('\n')[0] : ''))); return; }
             next(v);
         });
     }
-    get(ROOT, SVC, 'Interfaces', function (paths) {
-        if (!Array.isArray(paths)) { cb(new Error('no interface list')); return; }
-        (function next(i) {
-            if (i >= paths.length) { cb(new Error('wpa_supplicant has no interface ' + iface)); return; }
-            get(paths[i], SVC + '.Interface', 'Ifname', function (name) {
-                if (name !== iface) { next(i + 1); return; }
-                get(paths[i], SVC + '.Interface.P2PDevice', 'Group', function (group) {
-                    if (!group || group === '/') { cb(new Error(iface + ' has no P2P group')); return; }
-                    get(group, SVC + '.Group', 'Frequency', function (mhz) {
-                        if (typeof mhz !== 'number') { cb(new Error('no frequency for ' + iface)); return; }
-                        cb(null, mhz);
-                    });
-                });
+    function readGroup(objPath, onErr) {
+        get(objPath, SVC + '.Interface.P2PDevice', 'Group', onErr, function (group) {
+            if (!group || group === '/') { onErr(new Error(iface + ' has no P2P group')); return; }
+            get(group, SVC + '.Group', 'Frequency', onErr, function (mhz) {
+                if (typeof mhz !== 'number') { onErr(new Error('no frequency for ' + iface)); return; }
+                cb(null, mhz);
             });
-        })(0);
-    });
+        });
+    }
+    function walk() {
+        get(ROOT, SVC, 'Interfaces', cb, function (paths) {
+            if (!Array.isArray(paths)) { cb(new Error('no interface list')); return; }
+            (function next(i) {
+                if (i >= paths.length) { cb(new Error('wpa_supplicant has no interface ' + iface)); return; }
+                get(paths[i], SVC + '.Interface', 'Ifname', cb, function (name) {
+                    if (name !== iface) { next(i + 1); return; }
+                    if (cache) { cache.iface = iface; cache.path = paths[i]; }
+                    readGroup(paths[i], cb);
+                });
+            })(0);
+        });
+    }
+    if (cache && cache.iface === iface && cache.path) {
+        readGroup(cache.path, function () {
+            cache.iface = null;
+            cache.path = null;
+            walk();
+        });
+        return;
+    }
+    walk();
 }
 
 function kb(rate) { return Math.round(rate / 1024); }
@@ -180,6 +197,7 @@ function Sampler(o) {
     this.reading = false;
     this.timers = [];
     this.gen = 0;               /* the CarPlay session a sample belongs to */
+    this.ifaceCache = { iface: null, path: null };
 }
 
 Sampler.prototype.now = function () { return this.o.now ? this.o.now() : Date.now(); };
@@ -204,6 +222,8 @@ Sampler.prototype.tick = function () {
         if (this.session) {
             this.session = false;
             this.prev = null;
+            this.ifaceCache.iface = null;
+            this.ifaceCache.path = null;
             this.gen++;
             this.set(null, 'no CarPlay session');
         }
@@ -251,7 +271,7 @@ Sampler.prototype.sample = function () {
             return;
         }
         self.set({ band: b, iface: p.iface, freq: mhz, rate: p.rate }, null);
-    });
+    }, this.ifaceCache);
 };
 
 function keyOf(v) { return 'band ' + v.band + ' ' + v.iface + ' ' + v.freq; }

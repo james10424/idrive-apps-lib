@@ -38,6 +38,23 @@ int hex(char c)
     return -1;
 }
 
+/* The four hex digits at s[*i] into *cp, *i past them. */
+bool hex4(const std::string &s, size_t *i, unsigned *cp)
+{
+    if (*i + 4 > s.size())
+        return false;
+    unsigned v = 0;
+    for (int k = 0; k < 4; k++) {
+        const int h = hex(s[*i + k]);
+        if (h < 0)
+            return false;
+        v = v << 4 | (unsigned)h;
+    }
+    *i += 4;
+    *cp = v;
+    return true;
+}
+
 bool parse_string(const std::string &s, size_t *i, std::string *out)
 {
     if (*i >= s.size() || s[*i] != '"')
@@ -63,24 +80,34 @@ bool parse_string(const std::string &s, size_t *i, std::string *out)
         case 'b': out->push_back('\b'); break;
         case 'f': out->push_back('\f'); break;
         case 'u': {
-            if (*i + 4 > s.size())
-                return false;
             unsigned cp = 0;
-            for (int k = 0; k < 4; k++) {
-                int h = hex(s[*i + k]);
-                if (h < 0)
+            if (!hex4(s, i, &cp))
+                return false;
+            /* A high surrogate and the low one after it are one code point
+             * past U+FFFF; a surrogate alone is no character: refused. */
+            if (cp >= 0xdc00 && cp <= 0xdfff)
+                return false;
+            if (cp >= 0xd800 && cp <= 0xdbff) {
+                unsigned lo = 0;
+                if (*i + 2 > s.size() || s[*i] != '\\' || s[*i + 1] != 'u')
                     return false;
-                cp = cp << 4 | (unsigned)h;
+                *i += 2;
+                if (!hex4(s, i, &lo) || lo < 0xdc00 || lo > 0xdfff)
+                    return false;
+                cp = 0x10000 + ((cp - 0xd800) << 10) + (lo - 0xdc00);
             }
-            *i += 4;
-            /* UTF-8 of the code point; a surrogate half stands alone. */
             if (cp < 0x80) {
                 out->push_back((char)cp);
             } else if (cp < 0x800) {
                 out->push_back((char)(0xc0 | cp >> 6));
                 out->push_back((char)(0x80 | (cp & 0x3f)));
-            } else {
+            } else if (cp < 0x10000) {
                 out->push_back((char)(0xe0 | cp >> 12));
+                out->push_back((char)(0x80 | ((cp >> 6) & 0x3f)));
+                out->push_back((char)(0x80 | (cp & 0x3f)));
+            } else {
+                out->push_back((char)(0xf0 | cp >> 18));
+                out->push_back((char)(0x80 | ((cp >> 12) & 0x3f)));
                 out->push_back((char)(0x80 | ((cp >> 6) & 0x3f)));
                 out->push_back((char)(0x80 | (cp & 0x3f)));
             }
@@ -122,6 +149,27 @@ std::string frame_head(uint32_t ref, uint64_t id, const std::vector<FrameRect> &
         put16(&m, r.h);
     }
     return m;
+}
+
+std::string slot_message(uint32_t ref, uint32_t slot)
+{
+    std::string m;
+    m.reserve(13);
+    put32(&m, 9);
+    m.push_back((char)kSlot);
+    put32(&m, ref);
+    put32(&m, slot);
+    return m;
+}
+
+bool parse_slot(const char *body, size_t n, uint32_t *ref, uint32_t *slot)
+{
+    if (n != 8)
+        return false;
+    const unsigned char *p = reinterpret_cast<const unsigned char *>(body);
+    *ref = get32(p);
+    *slot = get32(p + 4);
+    return true;
 }
 
 bool next_message(const char *buf, size_t n, size_t *consumed, uint8_t *type, const char **body,
@@ -168,11 +216,16 @@ namespace {
 
 void put_floats(std::string *s, const float *v, size_t n)
 {
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    if (n)
+        s->append(reinterpret_cast<const char *>(v), n * sizeof(float));
+#else
     for (size_t i = 0; i < n; i++) {
         uint32_t u;
         std::memcpy(&u, &v[i], 4);
         put32(s, u);
     }
+#endif
 }
 
 uint32_t mesh_floats(uint8_t mask)
@@ -201,8 +254,13 @@ std::string mesh_message(uint32_t ref, uint32_t part, uint32_t vertices, const f
         put_floats(&body, texcoord, (size_t)vertices * 2);
     if (color)
         put_floats(&body, color, (size_t)vertices * 4);
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    if (indices)
+        body.append(reinterpret_cast<const char *>(index), (size_t)indices * sizeof(uint16_t));
+#else
     for (uint32_t i = 0; i < indices; i++)
         put16(&body, index[i]);
+#endif
     return encode(kMesh, body);
 }
 
@@ -227,8 +285,10 @@ bool parse_mesh(const char *body, size_t n, MeshHeader *out, std::string *err)
         *err = "a mesh has 1 to 65535 vertices";
         return false;
     }
-    if (m.indices < 3 || m.indices > kMaxMeshIndices || m.indices % 3) {
-        *err = "a mesh's indices are whole triangles, at most 196605";
+    /* Whole triangles, lines or points: the part's draw mode decides
+     * (MeshLayer::set_geometry). */
+    if (m.indices < 1 || m.indices > kMaxMeshIndices) {
+        *err = "a mesh has 1 to 196605 indices";
         return false;
     }
     const size_t floats = (size_t)m.vertices * mesh_floats(m.mask);
@@ -239,20 +299,31 @@ bool parse_mesh(const char *body, size_t n, MeshHeader *out, std::string *err)
     }
     const unsigned char *f = p + 17;
     for (size_t i = 0; i < floats; i++) {
-        const uint32_t u = get32(f + i * 4);
         float v;
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+        std::memcpy(&v, f + i * 4, 4);
+#else
+        const uint32_t u = get32(f + i * 4);
         std::memcpy(&v, &u, 4);
+#endif
         if (!std::isfinite(v)) {
             *err = "mesh values must be finite";
             return false;
         }
     }
     const unsigned char *idx = f + floats * 4;
-    for (uint32_t i = 0; i < m.indices; i++)
-        if (get16(idx + (size_t)i * 2) >= m.vertices) {
+    for (uint32_t i = 0; i < m.indices; i++) {
+        uint16_t v;
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+        std::memcpy(&v, idx + (size_t)i * 2, 2);
+#else
+        v = get16(idx + (size_t)i * 2);
+#endif
+        if (v >= m.vertices) {
             *err = "a mesh index is past its vertices";
             return false;
         }
+    }
     const unsigned char *a = f;
     m.position = a;
     a += (size_t)m.vertices * 12;
@@ -268,6 +339,38 @@ bool parse_mesh(const char *body, size_t n, MeshHeader *out, std::string *err)
         m.color = a;
     m.index = idx;
     *out = m;
+    return true;
+}
+
+bool utf8_ok(const std::string &s)
+{
+    for (size_t i = 0; i < s.size();) {
+        const uint8_t b = (uint8_t)s[i];
+        uint32_t cp, min;
+        int n;
+        if (b < 0x80) {
+            cp = b, n = 1, min = 0;
+        } else if ((b & 0xe0) == 0xc0) {
+            cp = b & 0x1f, n = 2, min = 0x80;
+        } else if ((b & 0xf0) == 0xe0) {
+            cp = b & 0x0f, n = 3, min = 0x800;
+        } else if ((b & 0xf8) == 0xf0) {
+            cp = b & 0x07, n = 4, min = 0x10000;
+        } else {
+            return false;
+        }
+        if (i + n > s.size())
+            return false;
+        for (int k = 1; k < n; k++) {
+            const uint8_t c = (uint8_t)s[i + k];
+            if ((c & 0xc0) != 0x80)
+                return false;
+            cp = (cp << 6) | (c & 0x3f);
+        }
+        if (cp < min || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff))
+            return false;
+        i += n;
+    }
     return true;
 }
 
@@ -352,10 +455,17 @@ std::string edit_key(const std::string &line)
         kind = "--hide";
     else if (kind == "--pass-on")
         kind = "--pass-off";
+    else if (kind == "--skip")
+        kind = "--play";
     else if (kind == "--uniform" || kind == "--move" || kind == "--scale" || kind == "--rotate" ||
              kind == "--viewport" || kind == "--set")
         rest = rest.substr(0, rest.rfind('='));
     return kind + " " + rest;
+}
+
+bool edit_once(const std::string &line)
+{
+    return edit_key(line).compare(0, 7, "--play ") == 0;
 }
 
 }  // namespace cr

@@ -47,7 +47,7 @@ SERVICES.forEach(function (name) {
     ['ExecStartPre', 'ExecStart', 'ExecStopPost'].forEach(function (k) {
         (u[k] || []).forEach(function (cmd) {
             assert(!/ulimit/.test(cmd), cmd);
-            if (/^-?\+/.test(cmd)) assert(/^-?\+\/usr\/bin\/node \S+\.js \w+$/.test(cmd), 'a root command runs node: ' + cmd);
+            if (/^-?\+/.test(cmd)) assert(/^-?\+(\/usr\/bin\/node \S+\.js \w+|\/bin\/sh -c '.*')$/.test(cmd), 'a root command runs node or a shell helper: ' + cmd);
         });
     });
 });
@@ -71,10 +71,12 @@ assert(!(logs.ExecStartPre || []).length && !(logs.ExecStopPost || []).length, '
 var timer = unit('waze-on-cluster-journal.timer');
 assert(/^\d+$/.test(timer.OnBootSec[0]) && Number(timer.OnBootSec[0]) >= 5 && Number(timer.OnBootSec[0]) <= 15, 'OnBootSec=' + timer.OnBootSec);
 assert.deepStrictEqual(timer.AccuracySec, ['1s']);
-/* The firewall unit (root) takes the snapshot of what only root reads before
- * the logs service starts; a failure of it is no failure of the unit. */
-assert.deepStrictEqual(fw.ExecStartPre, ['-/usr/bin/node /var/opt/waze-on-cluster/current/logs_fw.js prepare',
-    '-/usr/bin/node /var/opt/waze-on-cluster/current/logs_extra.js snapshot']);
+/* The firewall unit (root) prepares the saved-logs directory and takes the
+ * snapshot of what only root reads before the logs service starts; a failure
+ * of either is no failure of the unit. */
+assert.strictEqual(fw.ExecStartPre.length, 2, 'fw ExecStartPre count');
+assert(/^-\/bin\/sh -c '.*\/var\/opt\/waze-on-cluster\/saved.*chown 0:systemd-journal.*chmod 2770/.test(fw.ExecStartPre[0]), fw.ExecStartPre[0]);
+assert.strictEqual(fw.ExecStartPre[1], '-/usr/bin/node /var/opt/waze-on-cluster/current/logs_extra.js snapshot');
 assert(c.files.some(function (f) { return f.path === 'logs_extra.js' && f.from === 'patch/logs_extra.js'; }), 'logs_extra.js installed');
 assert(c.enable.some(function (e) { return e.unit === 'waze-on-cluster-journal.timer' && e.target === 'timers.target'; }));
 assert(c.enable.some(function (e) { return e.unit === 'waze-on-cluster-logs.socket' && e.target === 'sockets.target'; }));
@@ -84,6 +86,13 @@ assert(!c.enable.some(function (e) { return /journal\.service|logs(-fw)?\.servic
  * by themselves, are left to run out their window. */
 assert(c.restart.indexOf('waze-on-cluster-journal.service') >= 0);
 assert(c.restart.indexOf('waze-on-cluster-logs.service') < 0 && c.restart.indexOf('waze-on-cluster-logs-fw.service') < 0);
+/* The journal service writes only its RAM folder and its folder on
+ * /var/opt; var-opt-ro.service has it write its newest lines there at each
+ * shutdown, after the boot recovery's marks, a failure holding up nothing. */
+assert.deepStrictEqual(unit('waze-on-cluster-journal.service').ReadWritePaths, ['-/run/waze-on-cluster-journal -/var/opt/waze-on-cluster/journal']);
+var ro = unit('var-opt-ro.service.d/50-waze-on-cluster.conf');
+assert.deepStrictEqual(ro.ExecStartPre, ['-/bin/sh /var/opt/waze-on-cluster/current/shutdown_mark.sh',
+    '-/usr/bin/node /var/opt/waze-on-cluster/current/journal_keep.js keep shutdown']);
 console.log('ok   journal and logs units: in recmgr, ordered against none of the head unit\'s, started by a timer 10 s after boot or on demand, no core dumps, root only in node and the firewall unit');
 
 /* On a head unit that refuses it the capture stays up and exits only on a
@@ -110,3 +119,36 @@ c.units.forEach(function (x) {
     });
 });
 console.log('ok   waze-on-cluster.service: after ufipc_daemon and avbstreamhandler, ordering only, none of ours before them');
+
+/* The DLT capture runs in patchd, as root: no capture unit is installed and
+ * its recmgr name stays, so a waze-on-cluster-capture.service (one a
+ * downgrade lays, or one an update cut short left) never restarts the head
+ * unit when it stops. patchd starts after dlt.service, so it stops before it
+ * and its restore reaches the DLT daemon; ExecStopPost restores a capture
+ * left open, except while a capture unit is installed or runs. Boot
+ * recovery and the journal keeper stay services of their own: recovery's
+ * crash watch apart from every other part, the journal keeper unprivileged. */
+var pd = unit('waze-on-cluster-patchd.service');
+assert(!c.units.some(function (x) { return x.name === 'waze-on-cluster-capture.service'; }), 'no capture unit');
+assert(!c.enable.some(function (e) { return e.unit === 'waze-on-cluster-capture.service'; }) && c.restart.indexOf('waze-on-cluster-capture.service') < 0);
+assert(!fs.existsSync(path.join(root, 'systemd', 'waze-on-cluster-capture.service')));
+assert(c.recmgr.indexOf('waze-on-cluster-capture') >= 0, 'the capture unit\'s recmgr name kept');
+assert(c.files.some(function (f) { return f.path === 'dlt_capture.js'; }), 'dlt_capture.js installed');
+assert.deepStrictEqual(pd.ExecStart, ['/usr/bin/node /var/opt/waze-on-cluster/current/patchd.js --dlt-capture']);
+assert(!pd.User && !pd.DynamicUser && !pd.Group, 'patchd runs as root');
+assert(list(pd, 'After').indexOf('dlt.service') >= 0 && !pd.Wants && !pd.Requires && !pd.Before);
+assert.deepStrictEqual(pd.Restart, ['always']);
+assert.deepStrictEqual(pd.ExecStopPost, ["-/bin/sh -c '[ -e /etc/systemd/system/waze-on-cluster-capture.service ] || " +
+    "systemctl -q is-active waze-on-cluster-capture.service || exec /usr/bin/node /var/opt/waze-on-cluster/current/dlt_capture.js restore'"]);
+var rec = unit('waze-on-cluster-recovery.service');
+assert.deepStrictEqual(rec.ExecStart, ['/usr/bin/node /var/opt/waze-on-cluster/current/recovery.js']);
+assert(c.enable.some(function (e) { return e.unit === 'waze-on-cluster-recovery.service'; }) && c.restart.indexOf('waze-on-cluster-recovery.service') >= 0);
+assert.deepStrictEqual(unit('waze-on-cluster-journal.service').ExecStart, ['/usr/bin/node /var/opt/waze-on-cluster/current/journal_keep.js']);
+['waze-on-cluster.service', 'waze-on-cluster-patchd.service', 'waze-on-cluster-recovery.service'].forEach(function (name) {
+    var u = unit(name);
+    assert.deepStrictEqual(u.LimitCORE, ['1'], name + ' LimitCORE=1');
+    if (name === 'waze-on-cluster.service') assert.deepStrictEqual(u.MemoryLimit, ['256M'], name + ' MemoryLimit=256M');
+    else assert(!u.MemoryLimit, name + ' has no MemoryLimit');
+});
+assert(c.files.some(function (f) { return f.path === 'coding.js' && f.from === 'patch/coding.js'; }), 'coding.js installed');
+console.log('ok   the DLT capture in patchd (root, after dlt.service, restored at its stop), its recmgr name kept; recovery and the journal keeper on their own');

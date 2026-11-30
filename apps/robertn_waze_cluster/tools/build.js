@@ -19,7 +19,6 @@
  *     robertn_waze_cluster@<version>.tgz as the unit would. The repository
  *     carries no oap-sdk.
  */
-const fs = require('fs');
 const path = require('path');
 
 const HERE = path.join(__dirname, '..');

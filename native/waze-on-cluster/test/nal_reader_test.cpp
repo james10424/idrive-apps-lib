@@ -490,6 +490,55 @@ static void test_reset(const Stream &s)
     CHECK(datas(got) == expected(s));
 }
 
+/* Direct NAL feeding (RTP path) matches Annex-B push bit-for-bit, flags included. */
+static void test_push_nal(const Stream &s, const char *name)
+{
+    std::vector<Got> ref = feed_chunks(s.bytes, {s.bytes.size()});
+    NalReader r;
+    std::vector<Got> got;
+    auto sink = collect(got);
+    for (const auto &au : s.aus) {
+        for (int idx : au)
+            r.push_nal(s.nals[idx].data(), s.nals[idx].size(), sink);
+        r.end_au(sink);
+    }
+    bool same = got.size() == ref.size();
+    for (size_t i = 0; same && i < ref.size(); i++)
+        same = got[i].data == ref[i].data && got[i].sps == ref[i].sps && got[i].idr == ref[i].idr && got[i].b == ref[i].b;
+    if (!same)
+        std::printf("FAIL %s: push_nal mismatch\n", name);
+    CHECK(same);
+}
+
+/* Oversized corrupt NAL units and AUs are dropped without unbounded growth,
+ * and subsequent valid access units still frame cleanly. */
+static void test_size_caps(const Stream &s)
+{
+    NalReader r;
+    std::vector<Got> got;
+    auto sink = collect(got);
+    Bytes huge(NalReader::kMaxNalBytes + 8192, 0x55);
+    huge[0] = 0; huge[1] = 0; huge[2] = 0; huge[3] = 1; huge[4] = 0x41; huge[5] = 0x9a;
+    r.push(huge.data(), huge.size(), false, sink);
+    r.push(s.bytes.data(), s.bytes.size(), false, sink);
+    r.flush(sink);
+    CHECK(datas(got) == expected(s));
+
+    /* Multi-NAL AU exceeding kMaxAuBytes is dropped cleanly (4 x 1 MB + 4B > 4 MB). */
+    NalReader r2;
+    std::vector<Got> got2;
+    auto sink2 = collect(got2);
+    Bytes filler(1u << 20, 0xff);
+    filler[0] = 0x0c;   /* filler NAL: stays in the same AU */
+    for (int i = 0; i < 4; i++)
+        r2.push_nal(filler.data(), filler.size(), sink2);
+    r2.end_au(sink2);
+    CHECK(got2.empty());
+    r2.push(s.bytes.data(), s.bytes.size(), false, sink2);
+    r2.flush(sink2);
+    CHECK(datas(got2) == expected(s));
+}
+
 int main()
 {
     Stream x264 = stream(x264_stream, sizeof x264_stream, x264_stream_nals,
@@ -514,6 +563,7 @@ int main()
         test_end_of_au(*t.s, t.spans, t.name);
         test_start_code_forms(*t.s, t.name);
         test_leading_garbage(*t.s);
+        test_push_nal(*t.s, t.name);
     }
     test_x264_flags(x264);
     test_delivery_point(x264, vt);
@@ -525,6 +575,7 @@ int main()
     test_header_only_slice();
     test_empty();
     test_reset(x264);
+    test_size_caps(x264);
 
     std::vector<Got> got = feed_chunks(vt.bytes, {vt.bytes.size()});
     CHECK(got.size() == 3 && got[0].sps && got[0].idr && !got[1].sps && !got[2].idr);

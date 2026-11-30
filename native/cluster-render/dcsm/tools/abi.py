@@ -137,12 +137,19 @@ def cmd_check(binary, symbols):
     interp = re.findall(r'Requesting program interpreter: ([^\]]+)\]', hdr)
     if interp and interp != [INTERP]:
         problems.append('interpreter %s, need %s' % (interp, INTERP))
+    undef = set()
     for name, _, _, defined, version in dyn_symbols(binary):
+        if not defined:
+            undef.add(name)
         if not defined and 'vsomeip_v3' in name and name not in unit:
             problems.append('imports %s, which the unit\'s libvsomeip3 does not export' % name)
         m = re.match(r'(GLIBC|GLIBCXX|CXXABI)_([0-9.]+)$', version)
         if m and version_tuple(m.group(2)) > MAX_VERSION[m.group(1)]:
             problems.append('%s needs %s' % (name, version))
+    if 'pthread_cond_timedwait' in undef and 'pthread_condattr_setclock' not in undef:
+        problems.append(
+            'imports pthread_cond_timedwait without pthread_condattr_setclock '
+            '(std::condition_variable timed waits hang on the iDrive 7 unit\'s CLOCK_MONOTONIC libstdc++)')
     for p in problems:
         print(p)
     print('%s: %s' % (binary, 'ok' if not problems else '%d problems' % len(problems)))

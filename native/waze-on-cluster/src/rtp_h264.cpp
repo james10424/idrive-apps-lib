@@ -6,8 +6,6 @@ namespace woc {
 
 namespace {
 
-const uint8_t kStartCode[4] = {0, 0, 0, 1};
-
 bool is_vcl(unsigned type) { return type >= 1 && type <= 5; }
 
 }  // namespace
@@ -36,6 +34,10 @@ bool RtpH264::push(const uint8_t *pkt, size_t len, const Sink &sink)
     const uint32_t ts = (uint32_t)pkt[4] << 24 | (uint32_t)pkt[5] << 16 | (uint32_t)pkt[6] << 8 | pkt[7];
     stats_.packets++;
 
+    if (have_seq_ && seq == seq_ && ts == ts_) {
+        stats_.dropped++;
+        return true;
+    }
     if (have_seq_ && seq != (uint16_t)(seq_ + 1)) {
         Gap g;
         g.expected = (uint16_t)(seq_ + 1);
@@ -62,7 +64,7 @@ bool RtpH264::push(const uint8_t *pkt, size_t len, const Sink &sink)
     vcl_done_ = false;
     bool ok = true;
     if (type >= 1 && type <= 23) {
-        single(p, n, sink);
+        deliver(p, n, sink);
     } else if (type == 24) {
         /* STAP-A: entries of a 16-bit size and a NAL unit. */
         size_t i = 1;
@@ -71,7 +73,7 @@ bool RtpH264::push(const uint8_t *pkt, size_t len, const Sink &sink)
             size_t sz = (size_t)(p[i] << 8 | p[i + 1]);
             i += 2;
             if (sz == 0 || i + sz > n) { ok = false; break; }
-            single(p + i, sz, sink);
+            deliver(p + i, sz, sink);
             i += sz;
         }
     } else if (type == 28) {
@@ -83,18 +85,22 @@ bool RtpH264::push(const uint8_t *pkt, size_t len, const Sink &sink)
             const uint8_t hdr = (uint8_t)((p[0] & 0xe0) | (p[1] & 0x1f));
             if (start) {
                 drop_fu();
-                fu_.assign(kStartCode, kStartCode + 4);
-                fu_.push_back(hdr);
+                fu_.assign(1, hdr);
                 in_fu_ = true;
-            } else if (!in_fu_ || fu_[4] != hdr) {
+            } else if (!in_fu_ || fu_[0] != hdr) {
                 drop_fu();
                 stats_.dropped++;   /* no start fragment for it */
             }
             if (in_fu_) {
-                fu_.insert(fu_.end(), p + 2, p + n);
-                if (last) {
-                    in_fu_ = false;
-                    deliver(fu_.data(), fu_.size(), sink);
+                if (fu_.size() + (n - 2) > kMaxFuBytes) {
+                    drop_fu();
+                    std::vector<uint8_t>().swap(fu_);
+                } else {
+                    fu_.insert(fu_.end(), p + 2, p + n);
+                    if (last) {
+                        in_fu_ = false;
+                        deliver(fu_.data(), fu_.size(), sink);
+                    }
                 }
             }
         }
@@ -108,19 +114,21 @@ bool RtpH264::push(const uint8_t *pkt, size_t len, const Sink &sink)
     return true;
 }
 
-void RtpH264::single(const uint8_t *nal, size_t len, const Sink &sink)
+void RtpH264::deliver(const uint8_t *nal, size_t len, const Sink &sink)
 {
-    nal_.assign(kStartCode, kStartCode + 4);
-    nal_.insert(nal_.end(), nal, nal + len);
-    deliver(nal_.data(), nal_.size(), sink);
-}
-
-void RtpH264::deliver(const uint8_t *annexb, size_t len, const Sink &sink)
-{
-    sink(annexb, len, false);
+    sink(nal, len, false);
     stats_.nals++;
     au_open_ = true;
-    vcl_done_ = vcl_done_ || is_vcl(annexb[4] & 0x1f);
+    const bool vcl = is_vcl(nal[0] & 0x1f);
+    au_vcl_ = au_vcl_ || vcl;
+    vcl_done_ = vcl_done_ || vcl;
+}
+
+void RtpH264::flush_au(const Sink &sink)
+{
+    if (!has_open_vcl_au())
+        return;
+    end_au(sink, false);
 }
 
 void RtpH264::drop_fu()
@@ -136,6 +144,7 @@ void RtpH264::end_au(const Sink &sink, bool by_marker)
     if (!au_open_)
         return;
     au_open_ = false;
+    au_vcl_ = false;
     stats_.aus++;
     stats_.aus_marker += by_marker;
     ended_by_marker_ = by_marker;

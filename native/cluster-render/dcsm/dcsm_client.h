@@ -235,6 +235,7 @@ public:
     void requestSlotStatus();
 
 private:
+    void send(vsomeip::method_t method, const uint8_t *data, size_t len, bool expectReply);
     void send(vsomeip::method_t method, const std::vector<uint8_t> &payload, bool expectReply);
     void onMessage(const std::shared_ptr<vsomeip::message> &m);
     void onAvailable(bool available);

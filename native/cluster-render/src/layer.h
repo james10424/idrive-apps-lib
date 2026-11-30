@@ -12,13 +12,15 @@
  * the scene once if any did, and tells each layer whether that flush went
  * (committed). A layer that staged nothing is not asked. A layer whose
  * failed write left its buffer half written either holds the target until
- * its whole rewrite goes (holds_flush) or is hidden until then. No
- * layer makes a texture, sampler or effect per update. */
+ * its whole rewrite goes (holds_flush) or is hidden until then. An image
+ * is hidden in each scene until its first whole write goes. No layer makes
+ * a texture, sampler or effect per update. */
 #ifndef CRS_LAYER_H
 #define CRS_LAYER_H
 
 #include <stdint.h>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -51,8 +53,18 @@ struct LayerParams {
     Klass klass = Klass::Content;
     int z = 0;
     bool visible = true, exclusive = false, prewarm = false, contend = false;
+    bool preload = false;     /* its target's scene kept fetched, not mapped, while nothing shows it (slots.h) */
     bool guide_hold = true;   /* false: no guide hold for its target while it wants it (slots.h) */
     bool yield = true;        /* false: its target gives way to no stock pop-up while it wants it (slots.h) */
+    /* While it is shown, every other client's video at most this many
+     * updates a second (Compositor::fps_cap); 0: no request. */
+    uint32_t others_fps = 0;
+    /* The target whose host placed this layer here (its producer's mark,
+     * PROTOCOL.md "Hosting from layers"); empty: none. */
+    std::string hosted;
+    /* The canvas it draws in (canvas.h), set when it is made; 0: the
+     * target's layer stack. */
+    uint32_t canvas = 0;
     Rect rect;
     float opacity = 1.0f;
     /* A quad turned (degrees clockwise) and scaled about its pivot: px, py
@@ -64,6 +76,8 @@ struct LayerParams {
 };
 
 enum class Stage { Idle, Wrote, Failed };
+
+enum class LayerKind { Video, Image, Effect, Mesh, Text };
 
 /* What a layer's stage() wrote since the layer was made: frames (a video's)
  * or images written, their bytes, writes or flushes that failed, and stages
@@ -87,6 +101,9 @@ public:
     bool set(const std::string &name, UniformType t, const float *v, uint32_t elements);
     void dirty_all();
     void dirty(const std::string &name);
+    /* name follows a shared value (on) and is not staged, or does not any
+     * more and goes again with its own value, if it has one. */
+    void link(const std::string &name, bool on);
     /* Sends the changed ones to drawable; whether any went. One the shader
      * does not have is the client's mistake: dropped, not retried every
      * tick. */
@@ -103,7 +120,9 @@ private:
         bool dirty = true;
     };
     std::map<std::string, Value> values_;
+    std::set<std::string> linked_;
     size_t floats_ = 0;
+    bool any_dirty_ = false;
 };
 
 class Layer {
@@ -119,6 +138,7 @@ public:
     uint32_t id() const { return id_; }
     int target() const { return target_; }
     uint64_t seq() const { return seq_; }
+    virtual LayerKind layer_kind() const = 0;
     virtual const char *kind() const = 0;
 
     LayerParams params;
@@ -143,6 +163,14 @@ public:
     bool stop(uint32_t anim);
     /* The quad or part a sampler of part is bound on; 0: none. */
     virtual int drawable(uint32_t) const { return 0; }
+    /* The uniforms of the quad (part 0) or of a mesh layer's part; null
+     * when it has none. */
+    virtual Uniforms *uniforms_of(uint32_t) { return nullptr; }
+    /* An animation of the part's uniform name plays (or waits). */
+    bool animating(uint32_t part, const std::string &name) const;
+    /* The largest x or y scale an animation of the part's scale reaches
+     * (absolute); 1 with none. */
+    float animated_scale(uint32_t part) const;
     /* What the renderer refused of the layer's content after it was
      * attached; empty: nothing. */
     virtual std::string refusal() const { return std::string(); }
@@ -191,6 +219,7 @@ public:
     /* A line for the status: what it wrote. */
     virtual std::string stats() const { return ""; }
     virtual WriteStats write_stats() const { return WriteStats(); }
+    virtual uint64_t budget_holds() const { return 0; }
     /* Pixel bytes its buffers hold in the scene; 0 when not attached. */
     virtual size_t buffer_bytes() const { return 0; }
 
@@ -272,6 +301,7 @@ public:
 
     ImageLayer(uint32_t id, int target, uint64_t seq, crk::UploadPacer &pacer, int effect, uint32_t w, uint32_t h,
                uint32_t fps, Sampling sampling, int64_t now_ms);
+    LayerKind layer_kind() const override { return LayerKind::Image; }
     const char *kind() const override { return "image"; }
     static const char *size_error(uint32_t w, uint32_t h);
 
@@ -293,6 +323,7 @@ public:
     int64_t wake_in_ms(int64_t now_ms) const override;
     std::string stats() const override;
     WriteStats write_stats() const override;
+    uint64_t budget_holds() const override { return held_budget_; }
     size_t buffer_bytes() const override { return g_ ? (size_t)w_ * h_ * 4 : 0; }
     bool fades() const override { return true; }
     void occlude(Coverage *cov, const Shown &s) override;
@@ -353,6 +384,7 @@ class EffectLayer : public Layer {
 public:
     EffectLayer(uint32_t id, int target, uint64_t seq, crk::UploadPacer &pacer, int effect, uint32_t time_fps,
                 int64_t now_ms);
+    LayerKind layer_kind() const override { return LayerKind::Effect; }
     const char *kind() const override { return "effect"; }
 
     static const size_t kMaxUniforms = Uniforms::kMaxNames;
@@ -362,6 +394,10 @@ public:
     bool set_uniform(const std::string &name, UniformType t, const float *v, uint32_t elements);
     /* u_time from the renderer's clock. */
     void cluster_time();
+    /* How its quad blends and which channels it writes (PROTOCOL.md
+     * "Render state"); applied with the next flush. */
+    const PartLook &look() const { return look_; }
+    void set_look(const PartLook &look);
 
     bool ready(int64_t) const override { return true; }
     bool attach(Graph *g, int64_t now_ms, std::string *err) override;
@@ -372,6 +408,7 @@ public:
     void committed(bool ok, int64_t now_ms) override;
     int64_t wake_in_ms(int64_t now_ms) const override;
     int drawable(uint32_t part) const override { return part ? 0 : quad_; }
+    Uniforms *uniforms_of(uint32_t part) override { return part ? nullptr : &uniforms_; }
 
 protected:
     int animated(uint32_t part) const override { return part ? 0 : quad_; }
@@ -380,6 +417,8 @@ protected:
         return quad_animation_error(part, a);
     }
     void restore(uint32_t part, const Animation &a) override;
+    /* Its quad in the attached scene; 0: none. */
+    int quad_handle() const { return quad_; }
 
 private:
     int effect_;
@@ -389,6 +428,8 @@ private:
     int64_t born_ms_;
     Uniforms uniforms_;
     bool staged_ = false;
+    PartLook look_ = quad_look();
+    bool look_dirty_ = false;   /* the quad does not have look_ yet */
 };
 
 }  // namespace crs

@@ -57,6 +57,8 @@ const char *target_state_name(TargetState s)
     case TargetState::Lingering: return "lingering";
     case TargetState::Waiting: return "waiting";
     case TargetState::Unavailable: return "unavailable";
+    case TargetState::Loading: return "loading";
+    case TargetState::Loaded: return "loaded";
     default: return "idle";
     }
 }
@@ -81,9 +83,18 @@ int SlotManager::index(const std::string &name) const
 
 int SlotManager::by_scene(uint64_t scene_id) const
 {
-    /* A scene id belongs to at most one requested target (scene_busy). */
+    /* A scene id belongs to at most one requested or loaded target
+     * (scene_busy). */
     for (size_t i = 0; i < specs_.size(); i++)
-        if (specs_[i].scene_id == scene_id && t_[i].requested)
+        if (specs_[i].scene_id == scene_id && (t_[i].requested || t_[i].loaded))
+            return (int)i;
+    return -1;
+}
+
+int SlotManager::by_held(uint64_t scene_id) const
+{
+    for (size_t i = 0; i < specs_.size(); i++)
+        if (specs_[i].scene_id == scene_id && (t_[i].requested || t_[i].kept || (t_[i].loaded && t_[i].unmapping)))
             return (int)i;
     return -1;
 }
@@ -100,9 +111,30 @@ int SlotManager::by_published(uint64_t scene_id) const
 bool SlotManager::scene_busy(int i) const
 {
     for (size_t j = 0; j < specs_.size(); j++)
-        if ((int)j != i && specs_[j].scene_id == specs_[i].scene_id && t_[j].requested)
+        if ((int)j != i && specs_[j].scene_id == specs_[i].scene_id && (t_[j].requested || t_[j].kept || t_[j].loaded))
             return true;
     return false;
+}
+
+bool SlotManager::scene_wanted(int i) const
+{
+    for (size_t j = 0; j < specs_.size(); j++)
+        if ((int)j != i && specs_[j].scene_id == specs_[i].scene_id && t_[j].wanted)
+            return true;
+    return false;
+}
+
+void SlotManager::give_way(int i, int64_t now_ms)
+{
+    for (size_t k = 0; k < specs_.size(); k++) {
+        const int j = (int)k;
+        if (j == i || specs_[j].scene_id != specs_[i].scene_id || !t_[j].loaded || t_[j].wanted)
+            continue;
+        log_info("target %s: its loaded scene 0x%llx released for target %s, which shares its scene id",
+                 specs_[j].name.c_str(), (unsigned long long)specs_[j].scene_id, specs_[i].name.c_str());
+        take_down(j, now_ms);
+        set(j, TargetState::Waiting, Holder::None, "scene id in use by another target", now_ms, now_ms);
+    }
 }
 
 int SlotManager::slot_status(uint64_t id) const
@@ -137,7 +169,7 @@ Holder SlotManager::holder_of(uint64_t content, uint64_t slot) const
 {
     if (content == 0)
         return Holder::None;
-    const int i = by_scene(content);
+    const int i = by_held(content);
     if (i >= 0 && specs_[i].slot == slot)
         return Holder::Us;
     return stock_scene(content) ? Holder::Stock : Holder::Foreign;
@@ -224,12 +256,13 @@ bool SlotManager::yields(int i, int64_t now_ms)
     return true;
 }
 
-void SlotManager::want(int i, bool wanted, bool contend, bool guide_hold, bool yield)
+void SlotManager::want(int i, bool wanted, bool contend, bool guide_hold, bool yield, bool preload)
 {
     t_[i].wanted = wanted && !t_[i].refused;
     t_[i].contend = t_[i].wanted && contend;
     t_[i].guide_hold = guide_hold;
     t_[i].yield = yield;
+    t_[i].preload = preload && !t_[i].refused;
 }
 
 bool SlotManager::fall_back(int i, const std::string &why, int64_t now_ms)
@@ -246,6 +279,7 @@ bool SlotManager::fall_back(int i, const std::string &why, int64_t now_ms)
     specs_[i].scene_id = specs_[i].fallback_scene_id;
     specs_[i].fallback_scene_id = 0;
     t.ladder = 0;
+    status_gen_++;
     return true;
 }
 
@@ -263,7 +297,30 @@ void SlotManager::follow(int64_t now_ms)
                      declined ? "not held: a layer of the target it follows has guide_hold 0"
                               : "held again while the target it follows is shown");
         t.declined = declined;
-        const bool shown = lead >= 0 && t_[lead].status.state == TargetState::Shown && !declined;
+        /* The box mapped in the slot, or, while held, within kNotMappedMs of
+         * the last pass it was: a take-over's unmap and the HMI's map again
+         * behind ours are reported apart. */
+        const bool mapped = box_mapped(i);
+        if (mapped)
+            t.box_ms = now_ms;
+        /* Kept through a lock: the lock unmapped the box with ours. */
+        const bool boxed = mapped || t.kept || (t.requested && t.box_ms >= 0 && now_ms - t.box_ms < kNotMappedMs);
+        if (boxed != t.boxed)
+            log_info("target %s: %s; slot 0x%llx %s", specs_[i].name.c_str(),
+                     boxed ? "the box is mapped: held while the map is shown" : "no box mapped: not held",
+                     (unsigned long long)specs_[i].slot, rows_text(specs_[i].slot).c_str());
+        t.boxed = boxed;
+        /* While the map is kept through a lock or mapped again after it, a
+         * hold stays held only when that lock took it too: kept, mapped
+         * again since, or its own slot locked with its loss still to come. */
+        const bool lead_kept = lead >= 0 && kept(lead);
+        if (!lead_kept)
+            t.lock_hold = false;
+        if (t.kept)
+            t.lock_hold = true;
+        const bool lead_on = lead >= 0 && (t_[lead].status.state == TargetState::Shown ||
+                                           (lead_kept && (t.kept || (t.requested && (t.lock_hold || locked(i))))));
+        const bool shown = lead_on && !declined && boxed;
 
         SlotInfo row;
         const uint64_t y = yield_to(i, &row);
@@ -279,7 +336,7 @@ void SlotManager::follow(int64_t now_ms)
         }
         if (y && t.requested && !t.lost_parked)
             note_loss(i, "yielded to other content", now_ms);
-        if ((y || t.given_up) && t.requested)
+        if ((y || t.given_up) && (t.requested || t.kept))
             release(i, now_ms);
         want(i, shown && !y && !t.given_up, true);
     }
@@ -289,6 +346,17 @@ bool SlotManager::takes(int i, uint64_t content) const
 {
     const std::vector<uint64_t> &c = specs_[i].take_over_contents;
     return std::find(c.begin(), c.end(), content) != c.end();
+}
+
+bool SlotManager::box_mapped(int i) const
+{
+    auto it = slots_.find(specs_[i].slot);
+    if (it == slots_.end())
+        return false;
+    for (const SlotInfo &s : it->second)
+        if (s.map_status && takes(i, s.content))
+            return true;
+    return false;
 }
 
 uint64_t SlotManager::yield_to(int i, SlotInfo *row) const
@@ -351,18 +419,6 @@ uint64_t SlotManager::reported_slot(int i, const std::map<uint64_t, std::vector<
         *why = b;
         return box->slot;
     }
-    if (specs_[i].slot)
-        return 0;
-    /* No box yet: the HMI's choice, the first of them reported enabled. */
-    for (uint64_t id : allowed) {
-        auto r = rows.find(id);
-        if (r == rows.end() || r->second.empty() || !r->second.front().status)
-            continue;
-        std::snprintf(b, sizeof b, "the first of the box's slots the slot table reports enabled (status %u)",
-                      r->second.front().status);
-        *why = b;
-        return id;
-    }
     return 0;
 }
 
@@ -381,6 +437,7 @@ void SlotManager::move_hold(int i, uint64_t slot, const std::string &why, int64_
         note_loss(i, "moved with the box to another slot", now_ms, true);
     take_down(i, now_ms);
     spec.slot = slot;
+    status_gen_++;
     t.verdict = false;
     t.removed_ms = -1;
     t.not_ready = 0;
@@ -432,14 +489,81 @@ std::string SlotManager::table_text() const
     return s;
 }
 
+void SlotManager::log_incident(int i, TargetState s, Holder h, const std::string &reason)
+{
+    Target &t = t_[i];
+    std::string why;
+    auto has = [&reason](const char *x) { return reason.find(x) != std::string::npos; };
+    if (!loss_hint_.empty())
+        why = loss_hint_;
+    else if (s == TargetState::Unavailable)
+        why = "display service gone";
+    else if (s == TargetState::Parked)
+        why = "parked behind other content";
+    else if (reason == kPopupReason)
+        why = "yielded to a pop-up";
+    else if (locked(i) || reason == "slot locked")
+        why = "slot locked";
+    else if (h == Holder::Stock)
+        why = "taken by the stock HMI";
+    else if (h == Holder::Foreign)
+        why = "taken by other content";
+    else if (has("fetch removed"))
+        why = "KOMBI removal";
+    else if (has("offer stopped"))
+        why = "stream gone";
+    else if (has("unmapped") || has("not mapped"))
+        why = "unmap";
+    else if (has("not rendered"))
+        why = "renderer unsubscribed";
+    else
+        why = reason.empty() ? std::string(target_state_name(s)) : reason;
+    loss_hint_.clear();
+    const std::string budget = budget_text ? ", " + budget_text() : std::string();
+    log_warn("INCIDENT target %s lost: %s%s, since-shown %lld s", specs_[i].name.c_str(), why.c_str(), budget.c_str(),
+             (long long)(t.incident_shown_ms / 1000));
+    t.incident_logged = true;
+}
+
 void SlotManager::set(int i, TargetState s, Holder h, const std::string &reason, int64_t now_ms, int64_t retry_ms)
 {
-    TargetStatus &st = t_[i].status;
+    Target &t = t_[i];
+    TargetStatus &st = t.status;
+    if (specs_[i].follows.empty()) {
+        if (st.state == TargetState::Shown && s != TargetState::Shown && s != TargetState::Lingering && t.wanted) {
+            t.incident_ms = now_ms;
+            t.incident_shown_ms = now_ms - t.shown_ms;
+            t.incident_logged = false;
+            t.incident_asked = false;
+            /* A loss the next table report decides: logged once it has. */
+            if (!t.verdict)
+                log_incident(i, s, h, reason);
+        } else if (t.incident_ms >= 0) {
+            /* The loss's first state once the verdict is in, or given up. */
+            if (!t.incident_logged && !t.verdict)
+                log_incident(i, s == TargetState::Shown ? st.state : s, s == TargetState::Shown ? st.holder : h,
+                             s == TargetState::Shown ? st.reason : reason);
+            if (s == TargetState::Shown) {
+                const char *path = !t.incident_asked ? "shown again by the display"
+                                   : t.remapped        ? "fast re-map"
+                                                       : "full request";
+                log_warn("INCIDENT target %s back after %lld ms, %s", specs_[i].name.c_str(),
+                         (long long)(now_ms - t.incident_ms), path);
+                t.incident_ms = -1;
+            } else if ((s == TargetState::Idle || s == TargetState::Loading || s == TargetState::Loaded) && !t.wanted) {
+                log_warn("INCIDENT target %s not back: released after %lld ms", specs_[i].name.c_str(),
+                         (long long)(now_ms - t.incident_ms));
+                t.incident_ms = -1;
+            }
+        }
+    }
     if (st.state != s && !specs_[i].follows.empty())
         log_info("target %s: hold %s (was %s)%s%s; ours 0x%llx; slot 0x%llx %s", specs_[i].name.c_str(),
                  target_state_name(s), target_state_name(st.state), reason.empty() ? "" : ": ", reason.c_str(),
                  (unsigned long long)specs_[i].scene_id, (unsigned long long)specs_[i].slot,
                  rows_text(specs_[i].slot).c_str());
+    if (st.state != s || st.holder != h || st.reason != reason)
+        status_gen_++;
     if (st.state != s)
         t_[i].since_ms = now_ms;
     st.state = s;
@@ -454,15 +578,19 @@ void SlotManager::set(int i, TargetState s, Holder h, const std::string &reason,
 void SlotManager::take_down(int i, int64_t now_ms)
 {
     Target &t = t_[i];
-    if (!t.requested)
+    if (!t.requested && !t.kept && !t.loaded)
         return;
     if (port_->available()) {
         port_->release(specs_[i]);
         released_[specs_[i].scene_id] = now_ms;
     }
     t.requested = false;
+    t.kept = t.remap = t.lock_takeover = t.lock_hold = false;
+    t.loaded = t.from_load = t.load_done = t.unmapping = false;
+    t.still_mapped_ms = -1;
     t.unmapped_ms = -1;
     t.status.rendering = Rendering::None;
+    status_gen_++;
 }
 
 void SlotManager::drop_scene(int i)
@@ -473,6 +601,7 @@ void SlotManager::drop_scene(int i)
     subs_.erase(specs_[i].scene_id);
     t_[i].scene = false;
     t_[i].resend_due = false;
+    status_gen_++;
 }
 
 void SlotManager::republish(int i, int64_t now_ms)
@@ -484,6 +613,7 @@ void SlotManager::republish(int i, int64_t now_ms)
     scenes_->unpublish(spec);
     subs_[spec.scene_id] = Subscribers();   /* its renderer subscribes again */
     t.scene_ms = now_ms;
+    status_gen_++;
     std::string err;
     if (scenes_->publish(spec, &err))
         return;
@@ -546,14 +676,10 @@ void SlotManager::wait(int i, Holder h, bool use_ladder, const std::string &reas
     set(i, TargetState::Waiting, h, reason, now_ms, retry);
 }
 
-void SlotManager::acquire(int i, int64_t now_ms)
+bool SlotManager::prepare(int i, int64_t now_ms)
 {
     Target &t = t_[i];
     const TargetSpec &spec = specs_[i];
-    if (scene_busy(i)) {
-        set(i, TargetState::Waiting, Holder::None, "scene id in use by another target", now_ms, now_ms);
-        return;
-    }
     if (t.scene) {
         t.resend_due = true;
     } else {
@@ -566,12 +692,13 @@ void SlotManager::acquire(int i, int64_t now_ms)
         std::string err;
         if (!scenes_->publish(spec, &err)) {
             wait(i, Holder::None, true, "scene: " + err, now_ms);
-            return;
+            return false;
         }
         t.scene = true;
         t.scene_ms = now_ms;
         t.fresh_retries = 0;
         subs_[spec.scene_id] = Subscribers();
+        status_gen_++;
     }
     auto r = released_.find(spec.scene_id);
     if (r != released_.end()) {
@@ -588,7 +715,22 @@ void SlotManager::acquire(int i, int64_t now_ms)
                                                  : "its renderer unsubscribing");
         released_.erase(r);
     }
+    return true;
+}
+
+void SlotManager::acquire(int i, int64_t now_ms)
+{
+    Target &t = t_[i];
+    const TargetSpec &spec = specs_[i];
+    if (scene_busy(i)) {
+        set(i, TargetState::Waiting, Holder::None, "scene id in use by another target", now_ms, now_ms);
+        return;
+    }
+    if (!prepare(i, now_ms))
+        return;
     t.requested = true;
+    t.remapped = false;
+    t.incident_asked = true;
     t.last_request_ms = t.mapped_ms = now_ms;
     t.mapped_seq = ++mapped_seq_;
     t.first_show = true;
@@ -598,20 +740,235 @@ void SlotManager::acquire(int i, int64_t now_ms)
     t.ahead.clear();
     if (!spec.follows.empty())
         note_ahead(i);
+    t.watch_ms = now_ms;
     port_->request(spec);
     set(i, TargetState::Acquiring, Holder::None, "", now_ms);
 }
 
+void SlotManager::load(int i, int64_t now_ms)
+{
+    Target &t = t_[i];
+    const TargetSpec &spec = specs_[i];
+    if (scene_busy(i) || scene_wanted(i)) {
+        set(i, TargetState::Waiting, Holder::None, "scene id in use by another target", now_ms, now_ms);
+        return;
+    }
+    if (!prepare(i, now_ms))
+        return;
+    log_info("target %s: a layer has preload 1: fetching scene 0x%llx, not mapping it", spec.name.c_str(),
+             (unsigned long long)spec.scene_id);
+    t.loaded = true;
+    t.load_done = t.unmapping = false;
+    t.still_mapped_ms = -1;
+    t.last_request_ms = t.watch_ms = now_ms;
+    t.unmapped_ms = -1;
+    port_->load(spec);
+    set(i, TargetState::Loading, Holder::None, "", now_ms);
+}
+
+bool SlotManager::unmap(int i, int64_t now_ms)
+{
+    Target &t = t_[i];
+    const TargetSpec &spec = specs_[i];
+    if (!t.requested || !port_->unmap(spec))
+        return false;
+    log_info("target %s: not wanted: scene 0x%llx unmapped, kept fetched while a layer has preload 1",
+             spec.name.c_str(), (unsigned long long)spec.scene_id);
+    t.requested = false;
+    t.loaded = t.load_done = t.unmapping = true;
+    t.still_mapped_ms = -1;
+    t.remap = t.from_load = t.lock_takeover = false;
+    t.unmapped_ms = -1;
+    t.status.rendering = Rendering::None;
+    t.ladder = 0;
+    t.removed_ms = -1;
+    /* The stock HMI's content shows again because of us, as at a release. */
+    t.takeovers = 0;
+    t.takeover_ms = t.takeover_sent_ms + kTakeOverMs[0];
+    set(i, TargetState::Loaded, Holder::None, "", now_ms);
+    return true;
+}
+
+void SlotManager::tick_loaded(int i, int64_t now_ms, bool *poll_slots)
+{
+    Target &t = t_[i];
+    const TargetSpec &spec = specs_[i];
+    const TargetState s = t.status.state;
+    if (!loads(i) && !t.wanted) {
+        log_info("target %s: no layer has preload 1: its %s scene 0x%llx released", spec.name.c_str(),
+                 target_state_name(s), (unsigned long long)spec.scene_id);
+        take_down(i, now_ms);
+        set(i, TargetState::Idle, Holder::None, "", now_ms);
+        return;
+    }
+    if (s != TargetState::Loading && !t.load_done) {
+        /* Taken out of Loading before its fetch completed: loaded again. */
+        log_info("target %s: its load of scene 0x%llx was left before the fetch completed (target %s): released, "
+                 "loaded again",
+                 spec.name.c_str(), (unsigned long long)spec.scene_id, target_state_name(s));
+        take_down(i, now_ms);
+        set(i, TargetState::Idle, Holder::None, "", now_ms);
+        return;
+    }
+    if (t.still_mapped_ms >= 0 && now_ms - t.still_mapped_ms >= kNotMappedMs) {
+        log_warn("target %s: unmapped, and the slot table reports scene 0x%llx mapped for %lld ms since; releasing "
+                 "it and loading it again; slot 0x%llx %s",
+                 spec.name.c_str(), (unsigned long long)spec.scene_id, (long long)(now_ms - t.still_mapped_ms),
+                 (unsigned long long)spec.slot, rows_text(spec.slot).c_str());
+        take_down(i, now_ms);
+        wait(i, Holder::None, true, "unmapped, still mapped", now_ms);
+        return;
+    }
+    if (s == TargetState::Loading) {
+        if (now_ms - t.since_ms < kStartTimeoutMs)
+            return;
+        const bool accepted = port_->fetch_accepted(spec), stalled = accepted || t.no_fetch > 0;
+        port_->no_answer(spec, now_ms);
+        take_down(i, now_ms);
+        if (stalled)
+            stalled_fetch(i, accepted, now_ms);
+        wait(i, Holder::None, true, accepted ? "fetch accepted, never completed" : "no answer from the display", now_ms);
+        return;
+    }
+    if (!t.wanted) {
+        if (s != TargetState::Loaded)
+            set(i, TargetState::Loaded, Holder::None, "", now_ms);
+        else if (now_ms - t.since_ms >= kLadderResetMs)
+            t.ladder = 0;
+        return;
+    }
+    if (now_ms - t.last_request_ms < kMinRequestGapMs)
+        return;
+    if (yields(i, now_ms) || lock_holds(i, now_ms)) {
+        *poll_slots = true;
+        return;
+    }
+    remap(i, now_ms);
+}
+
+bool SlotManager::keep(int i, int64_t now_ms)
+{
+    Target &t = t_[i];
+    const TargetSpec &spec = specs_[i];
+    if (!t.requested || !port_->keep(spec))
+        return false;
+    log_info("target %s: slot 0x%llx locked: the display unmapped scene 0x%llx and keeps it fetched; it is mapped "
+             "again once the slot is back (kept %lld s at most)",
+             spec.name.c_str(), (unsigned long long)spec.slot, (unsigned long long)spec.scene_id,
+             (long long)(kKeepMs / 1000));
+    t.requested = false;
+    t.kept = true;
+    t.lock_hold = !spec.follows.empty();
+    t.kept_ms = now_ms;
+    /* A new lock: a hold it did not take is held only while its own slot
+     * is locked. */
+    for (size_t j = 0; j < specs_.size(); j++)
+        if (specs_[j].follows == spec.name && !t_[j].kept)
+            t_[j].lock_hold = false;
+    t.remap = t.lock_takeover = false;
+    t.unmapped_ms = -1;
+    t.verdict = false;
+    t.removed_ms = -1;
+    t.not_ready = 0;
+    t.status.rendering = Rendering::None;
+    set(i, TargetState::Waiting, Holder::None, "slot locked", now_ms, -1);
+    return true;
+}
+
+void SlotManager::remap(int i, int64_t now_ms)
+{
+    Target &t = t_[i];
+    const TargetSpec &spec = specs_[i];
+    const bool loaded = t.loaded;
+    if (!port_->remap(spec, now_ms)) {
+        if (loaded)
+            log_info("target %s: wanted, and the display no longer holds its loaded scene 0x%llx: released, asked "
+                     "for in full",
+                     spec.name.c_str(), (unsigned long long)spec.scene_id);
+        else
+            log_info("target %s: slot 0x%llx back after %lld ms locked, and the display no longer holds scene 0x%llx: "
+                     "released, asked for in full",
+                     spec.name.c_str(), (unsigned long long)spec.slot, (long long)(now_ms - t.kept_ms),
+                     (unsigned long long)spec.scene_id);
+        take_down(i, now_ms);
+        set(i, TargetState::Waiting, Holder::None, loaded ? "loaded scene dropped" : "slot free again", now_ms, now_ms);
+        return;
+    }
+    if (loaded)
+        log_info("target %s: wanted: mapping its loaded scene 0x%llx, no fetch, %lld ms after the fetch",
+                 spec.name.c_str(), (unsigned long long)spec.scene_id, (long long)(now_ms - t.last_request_ms));
+    else
+        log_info("target %s: slot 0x%llx back after %lld ms locked: mapping its kept scene 0x%llx again, no fetch",
+                 spec.name.c_str(), (unsigned long long)spec.slot, (long long)(now_ms - t.kept_ms),
+                 (unsigned long long)spec.scene_id);
+    t.kept = t.loaded = t.load_done = t.unmapping = false;
+    t.still_mapped_ms = -1;
+    t.from_load = loaded;
+    t.requested = true;
+    t.remap = t.remapped = t.incident_asked = true;
+    t.lock_takeover = spec.take_over_stock && !loaded;
+    t.last_request_ms = t.mapped_ms = now_ms;
+    t.mapped_seq = ++mapped_seq_;
+    t.first_show = true;
+    t.lock_seen = false;
+    t.lost_parked = false;
+    t.unmapped_ms = -1;
+    /* A renderer that unsubscribed meanwhile gets the scene whole when it
+     * subscribes again. */
+    t.resend_due = sub_lines_ && !subscribed(spec.scene_id);
+    if (!spec.follows.empty()) {
+        t.ahead.clear();
+        note_ahead(i);
+        t.box_ms = now_ms;   /* the HMI maps its box again with the unlock */
+    }
+    set(i, TargetState::Acquiring, Holder::None, "", now_ms);
+}
+
+bool SlotManager::remap_due(int i, int64_t now_ms)
+{
+    const Target &t = t_[i];
+    return t.kept && t.wanted && port_->available() && !lock_trusted(i, now_ms) &&
+           now_ms - t.last_request_ms >= kMinRequestGapMs;
+}
+
+void SlotManager::drop_kept(const char *why, int64_t now_ms)
+{
+    for (size_t k = 0; k < t_.size(); k++) {
+        const int i = (int)k;
+        if (t_[i].loaded) {
+            log_info("target %s: %s: its loaded scene 0x%llx released; fetched again on the ladder",
+                     specs_[i].name.c_str(), why, (unsigned long long)specs_[i].scene_id);
+            take_down(i, now_ms);
+            wait(i, Holder::None, true, why, now_ms);
+            continue;
+        }
+        if (!t_[i].kept)
+            continue;
+        log_info("target %s: %s: its kept scene 0x%llx released; asked for in full once the slot is back",
+                 specs_[i].name.c_str(), why, (unsigned long long)specs_[i].scene_id);
+        take_down(i, now_ms);
+        set(i, TargetState::Waiting, Holder::None, "slot locked", now_ms, now_ms);
+    }
+}
+
 void SlotManager::on_availability(bool up, int64_t now_ms)
 {
+    if (!slots_.empty())
+        status_gen_++;
     slots_.clear();
     away_.clear();
     disabled_.clear();
     if (up) {
         available_since_ms_ = now_ms;
+        boot_hold_ = port_->slot_table();
+        if (boot_hold_)
+            log_info("display service up: the first request waits for the slot table to show the stock HMI's content "
+                     "mapped, %lld s at most",
+                     (long long)(kBootHoldMs / 1000));
         return;
     }
     available_since_ms_ = -1;
+    boot_hold_ = false;
     released_.clear();
     /* A cluster restart takes the display service with it: logged with the
      * target mapped last, for reading the log. */
@@ -632,6 +989,11 @@ void SlotManager::on_availability(bool up, int64_t now_ms)
     /* The display is gone, and with it every mapping: nothing to release. */
     for (size_t i = 0; i < t_.size(); i++) {
         t_[i].requested = false;
+        t_[i].no_fetch = 0;
+        t_[i].kept = t_[i].remap = t_[i].lock_takeover = t_[i].lock_hold = false;
+        t_[i].loaded = t_[i].from_load = t_[i].load_done = t_[i].unmapping = false;
+        t_[i].still_mapped_ms = -1;
+        t_[i].stuck = 0;
         t_[i].status.rendering = Rendering::None;
         set((int)i, t_[i].wanted ? TargetState::Unavailable : TargetState::Idle, Holder::None,
             t_[i].wanted ? "display service not available" : "", now_ms);
@@ -654,6 +1016,7 @@ void SlotManager::on_shown(uint64_t scene_id, int64_t now_ms)
     t_[i].unmapped_ms = -1;
     set(i, TargetState::Shown, Holder::Us, "", now_ms);
     Target &t = t_[i];
+    t.remap = t.from_load = t.lock_takeover = false;
     t.shown_ms = t.check_ms = now_ms;
     if (t.first_show) {
         t.first_show = false;
@@ -661,7 +1024,24 @@ void SlotManager::on_shown(uint64_t scene_id, int64_t now_ms)
         t.mapped_seq = ++mapped_seq_;
     }
     t.removed_ms = -1;
+    t.no_fetch = t.stuck = 0;
     verify(i, now_ms);
+}
+
+void SlotManager::on_fetched(uint64_t scene_id, int64_t now_ms)
+{
+    const int i = by_scene(scene_id);
+    if (i < 0)
+        return;
+    Target &t = t_[i];
+    t.no_fetch = t.stuck = 0;
+    if (!t.loaded || t.status.state != TargetState::Loading)
+        return;
+    t.load_done = true;
+    log_info("target %s: loaded: scene 0x%llx fetched %lld ms after the fetch, not mapped", specs_[i].name.c_str(),
+             (unsigned long long)scene_id, (long long)(now_ms - t.last_request_ms));
+    charge_resend(i, now_ms);
+    set(i, TargetState::Loaded, Holder::None, "", now_ms);
 }
 
 void SlotManager::on_parked(uint64_t scene_id, int64_t now_ms)
@@ -671,7 +1051,8 @@ void SlotManager::on_parked(uint64_t scene_id, int64_t now_ms)
         return;
     const TargetState s = t_[i].status.state;
     if (s == TargetState::Lingering) {
-        release(i, now_ms);   /* nobody wants it and nothing of it is on screen */
+        if (!loads(i) || !unmap(i, now_ms))
+            release(i, now_ms);   /* nobody wants it and nothing of it is on screen */
         return;
     }
     if (s == TargetState::Shown && !specs_[i].follows.empty()) {
@@ -699,6 +1080,7 @@ void SlotManager::park(int i, int64_t now_ms)
 {
     charge_resend(i, now_ms);
     t_[i].unmapped_ms = -1;
+    t_[i].remap = t_[i].from_load = false;   /* flushes stay held while parked */
     const Holder h = other_holder(i);
     log_info("target %s: %s in slot 0x%llx", specs_[i].name.c_str(), parked_reason(h).c_str(),
              (unsigned long long)specs_[i].slot);
@@ -715,7 +1097,7 @@ void SlotManager::take_over(int i, int64_t now_ms)
 {
     Target &t = t_[i];
     const TargetSpec &spec = specs_[i];
-    if (!spec.take_over_stock || !t.contend || now_ms < t.takeover_ms)
+    if (!spec.take_over_stock || !t.contend || (now_ms < t.takeover_ms && !t.lock_takeover))
         return;
     const SlotInfo *row = holder_row(i);
     if (!row || holder_of(row->content, row->slot) != Holder::Stock)
@@ -730,6 +1112,8 @@ void SlotManager::take_over(int i, int64_t now_ms)
                 (t.ahead.count(s.content) ? unmapped : behind).push_back(s);
     }
     const int64_t gap = kTakeOverMs[std::min(t.takeovers, kTakeOverSteps - 1)];
+    const bool after_lock = t.lock_takeover && now_ms < t.takeover_ms;
+    t.lock_takeover = false;
     t.takeovers++;
     t.takeovers_total++;
     t.takeover_sent_ms = now_ms;
@@ -744,9 +1128,10 @@ void SlotManager::take_over(int i, int64_t now_ms)
         }
         return s;
     };
-    log_info("target %s: take-over %d (%llu since start): unmapping the stock HMI's %s in slot 0x%llx as the HMI%s%s; "
+    log_info("target %s: take-over %d (%llu since start%s): unmapping the stock HMI's %s in slot 0x%llx as the HMI%s%s; "
              "the next no sooner than %g s; ours 0x%llx; slot %s",
-             spec.name.c_str(), t.takeovers, (unsigned long long)t.takeovers_total, list(unmapped).c_str(),
+             spec.name.c_str(), t.takeovers, (unsigned long long)t.takeovers_total,
+             after_lock ? ", the first after a lock, at once" : "", list(unmapped).c_str(),
              (unsigned long long)spec.slot, behind.empty() ? "" : "; left parked, mapped after ours: ",
              list(behind).c_str(), gap / 1000.0, (unsigned long long)spec.scene_id,
              rows_text(spec.slot).c_str());
@@ -787,10 +1172,22 @@ void SlotManager::not_mapped(int i, int64_t now_ms)
 void SlotManager::on_refused(uint64_t scene_id, Refusal r, const std::string &why, int64_t now_ms)
 {
     int i = by_scene(scene_id);
-    if (i < 0 || t_[i].status.state != TargetState::Acquiring)
+    if (i < 0 || (t_[i].status.state != TargetState::Acquiring && t_[i].status.state != TargetState::Loading))
         return;
     /* Who holds the slot, read while our scene still counts as ours. */
     Target &t = t_[i];
+    const bool loading = t.status.state == TargetState::Loading;
+    /* A map refused with the slot locked: the fetch is kept for the unlock. */
+    if (r != Refusal::Busy && lock_trusted(i, now_ms) && keep(i, now_ms))
+        return;
+    if (t.remap && r != Refusal::Busy && !(r == Refusal::NoSlot && !specs_[i].follows.empty())) {
+        log_info("target %s: the re-map of its %s scene 0x%llx refused (%s): released, asked for in full",
+                 specs_[i].name.c_str(), t.from_load ? "loaded" : "kept", (unsigned long long)specs_[i].scene_id,
+                 why.c_str());
+        take_down(i, now_ms);
+        set(i, TargetState::Waiting, Holder::None, "refused: " + why, now_ms, now_ms);
+        return;
+    }
     if (r == Refusal::FetchFailed && now_ms - t.scene_ms <= kFreshSceneMs && t.fresh_retries < kFreshRetries) {
         t.fresh_retries++;
         log_info("target %s: fetch failed %lld ms after its scene was published; asking again in %lld ms (%d of %d)",
@@ -832,7 +1229,8 @@ void SlotManager::on_refused(uint64_t scene_id, Refusal r, const std::string &wh
             h = Holder::Stock;   /* held by someone the table has not named yet */
     }
     take_down(i, now_ms);
-    if (h == Holder::Foreign || (h == Holder::Stock && !t_[i].contend))
+    /* A load waits for no slot: always the ladder. */
+    if (!loading && (h == Holder::Foreign || (h == Holder::Stock && !t_[i].contend)))
         wait(i, h, false, "refused: " + why, now_ms);
     else
         wait(i, h, true, "refused: " + why, now_ms);
@@ -844,8 +1242,24 @@ void SlotManager::on_lost(uint64_t scene_id, const std::string &why, int64_t now
     if (i < 0)
         return;
     const TargetState s = t_[i].status.state;
+    if (t_[i].loaded) {
+        /* Not on screen: no loss of a shown target, no evidence. */
+        log_info("target %s: the display dropped its loaded scene 0x%llx (%s): fetched again on the ladder",
+                 specs_[i].name.c_str(), (unsigned long long)scene_id, why.c_str());
+        take_down(i, now_ms);
+        const int ladder = t_[i].ladder;
+        wait(i, Holder::None, true, "taken: " + why, now_ms);
+        if (locked(i))
+            t_[i].ladder = ladder;
+        return;
+    }
     if (s != TargetState::Shown && s != TargetState::Lingering && s != TargetState::Acquiring &&
         s != TargetState::Parked)
+        return;
+    /* The slot's lock unmapped it: kept fetched for the unlock (parked, only
+     * a contending target, which takes the slot over anyway). */
+    if ((s == TargetState::Shown || (s == TargetState::Parked && t_[i].contend)) && lock_trusted(i, now_ms) &&
+        keep(i, now_ms))
         return;
     const bool ours_named = named(i);
     const Holder h = other_holder(i);
@@ -884,26 +1298,20 @@ bool SlotManager::locked(int i) const
     return d != disabled_.end() && d->second >= 0;
 }
 
-bool SlotManager::lock_holds(int i, int64_t now_ms)
+bool SlotManager::lock_trusted(int i, int64_t now_ms) const
 {
     const bool hold = !specs_[i].follows.empty();
     auto d = disabled_.find(specs_[i].slot);
-    const bool lock = d != disabled_.end() && d->second >= 0 && (hold || now_ms - d->second < kLockTrustMs);
-    const bool unlisted = hold && (!specs_[i].slot || slot_status(specs_[i].slot) < 0);
-    if (!lock && !unlisted)
+    return d != disabled_.end() && d->second >= 0 && (hold || now_ms - d->second < kLockTrustMs);
+}
+
+bool SlotManager::lock_holds(int i, int64_t now_ms)
+{
+    if (!lock_trusted(i, now_ms))
         return false;
-    std::string why = lock ? "slot locked" : "slot not reported";
-    if (!specs_[i].slot) {
-        why = "no slot:";
-        char b[24];
-        for (uint64_t s : specs_[i].table_slots) {
-            std::snprintf(b, sizeof b, " 0x%llx", (unsigned long long)s);
-            why += b;
-        }
-        why += " not reported enabled";
-    }
     const TargetStatus &st = t_[i].status;
-    set(i, TargetState::Waiting, st.holder, why, now_ms, st.state == TargetState::Waiting ? st.retry_ms : now_ms);
+    set(i, TargetState::Waiting, st.holder, "slot locked", now_ms,
+        st.state == TargetState::Waiting ? st.retry_ms : now_ms);
     return true;
 }
 
@@ -942,6 +1350,22 @@ void SlotManager::on_slots(const std::vector<SlotInfo> &slots, int64_t now_ms)
     std::map<uint64_t, std::vector<SlotInfo>> rows;
     for (const SlotInfo &s : slots)
         rows[s.slot].push_back(s);
+    /* The boot hold ends with the stock HMI's content mapped: none of our
+     * scene ids, which share its range. */
+    for (const SlotInfo &s : slots) {
+        if (!boot_hold_ || !s.map_status || !stock_scene(s.content))
+            continue;
+        bool ours = false;
+        for (const TargetSpec &spec : specs_)
+            ours = ours || s.content == spec.scene_id || s.content == spec.fallback_scene_id;
+        if (ours)
+            continue;
+        boot_hold_ = false;
+        log_info("display: the stock HMI's 0x%llx mapped in slot 0x%llx (map status %u) %lld ms after the display "
+                 "service came up: requests may go",
+                 (unsigned long long)s.content, (unsigned long long)s.slot, s.map_status,
+                 (long long)(now_ms - available_since_ms_));
+    }
     /* A hold whose slot comes from the table goes to the slot reported_slot
      * names, once the rows are in. */
     std::map<int, std::pair<uint64_t, std::string>> moves;
@@ -977,8 +1401,16 @@ void SlotManager::on_slots(const std::vector<SlotInfo> &slots, int64_t now_ms)
                 parked.push_back(Parked{(int)i, s.content, was});
         }
     }
-    for (auto &kv : rows)
-        slots_[kv.first].swap(kv.second);
+    for (auto &kv : rows) {
+        std::vector<SlotInfo> &dst = slots_[kv.first];
+        bool same = dst.size() == kv.second.size();
+        for (size_t k = 0; same && k < dst.size(); k++)
+            same = dst[k].status == kv.second[k].status && dst[k].content == kv.second[k].content &&
+                   dst[k].klass == kv.second[k].klass && dst[k].map_status == kv.second[k].map_status;
+        if (!same)
+            status_gen_++;
+        dst.swap(kv.second);
+    }
     for (const auto &mv : moves)
         move_hold(mv.first, mv.second.first, mv.second.second, now_ms);
     /* A hold's contents ahead of ours: joined while it acquires, left once
@@ -1040,6 +1472,9 @@ void SlotManager::on_slots(const std::vector<SlotInfo> &slots, int64_t now_ms)
             }
         if (mapped) {
             t.unmapped_ms = -1;
+        } else if (listed && (s == TargetState::Shown || t.contend) && s != TargetState::Lingering && locked((int)i) &&
+                   keep((int)i, now_ms)) {
+            continue;   /* the lock unmapped it with no map status */
         } else if (listed && t.unmapped_ms < 0) {
             t.unmapped_ms = now_ms;
             log_info("target %s: the slot table reports scene 0x%llx unmapped (target %s); asked for again if it "
@@ -1047,6 +1482,33 @@ void SlotManager::on_slots(const std::vector<SlotInfo> &slots, int64_t now_ms)
                      specs_[i].name.c_str(), (unsigned long long)specs_[i].scene_id, target_state_name(s),
                      (long long)kNotMappedMs, (unsigned long long)specs_[i].slot, rows_text(specs_[i].slot).c_str());
         }
+    }
+    /* Loaded by an unmap: its own row mapped (shown) since then is an unmap
+     * the display has not done; one unmapped, or gone, ends the watch. */
+    for (size_t i = 0; i < t_.size(); i++) {
+        Target &t = t_[i];
+        if (!t.loaded || !t.unmapping || !rows.count(specs_[i].slot))
+            continue;
+        bool mapped = false;
+        for (const SlotInfo &r : slots_[specs_[i].slot])
+            mapped = mapped || (r.content == specs_[i].scene_id && (r.map_status == 1 || r.map_status == 2));
+        if (!mapped) {
+            t.unmapping = false;
+            t.still_mapped_ms = -1;
+        } else if (t.still_mapped_ms < 0) {
+            t.still_mapped_ms = now_ms;
+            log_info("target %s: unmapped, and the slot table reports scene 0x%llx mapped; released if it stays so "
+                     "%lld ms; slot 0x%llx %s",
+                     specs_[i].name.c_str(), (unsigned long long)specs_[i].scene_id, (long long)kNotMappedMs,
+                     (unsigned long long)specs_[i].slot, rows_text(specs_[i].slot).c_str());
+        }
+    }
+    /* A kept target's slot reported not locked: its scene mapped again at
+     * once, ahead of the stock HMI's. */
+    for (size_t i = 0; i < t_.size(); i++) {
+        auto d = disabled.find(specs_[i].slot);
+        if (t_[i].kept && d != disabled.end() && d->second < 0 && remap_due((int)i, now_ms))
+            remap((int)i, now_ms);
     }
     /* A slot that comes back (disabled or held, then free) ends the wait of
      * a target on the ladder: it is asked for at once, not at the next
@@ -1096,27 +1558,52 @@ void SlotManager::on_slots(const std::vector<SlotInfo> &slots, int64_t now_ms)
 
 void SlotManager::tick(int64_t now_ms)
 {
+    if (console_live_since && (console_live_since(now_ms) >= 0) != console_live_) {
+        console_live_ = !console_live_;
+        if (console_live_)
+            log_info("renderer console: live again: a target fetched from now on has its renderer's subscription "
+                     "verified");
+        else
+            log_info("renderer console: quiet (no RAMSES line for a while, or ramses.Client below INFO): shown "
+                     "targets are not verified until fetched again while it is live");
+    }
     const bool up = port_->available();
-    const bool settling = available_since_ms_ >= 0 && now_ms - available_since_ms_ < kSettleMs;
+    const bool holding = up && boot_holds(now_ms);
+    const bool settling = available_since_ms_ >= 0 && (now_ms - available_since_ms_ < kSettleMs || holding);
     bool poll_slots = false;
 
     for (size_t k = 0; k < specs_.size(); k++) {
         const int i = (int)k;
         Target &t = t_[i];
         const TargetSpec &spec = specs_[i];
+        if (!t.wanted && !loads(i))
+            t.no_fetch = t.stuck = 0;
+        if (holding && (t.wanted || loads(i)))
+            poll_slots = true;
 
         /* A scene file came or went: published again, the stale scene
          * shown until then while nothing wants the target (its linger). */
         if (t.scene && (!t.requested || t.wanted) && scenes_->stale(spec)) {
             log_info("target %s: a scene file came or went: its scene goes and is published again", spec.name.c_str());
-            if (t.requested)
+            if (t.requested || t.kept || t.loaded) {
+                loss_hint_ = "scene file changed";
                 release(i, now_ms);
+            }
+            loss_hint_.clear();
             drop_scene(i);
         } else if (t.scene && scenes_->outdated(spec)) {
-            if (t.requested)
+            if (t.requested) {
                 republish(i, now_ms);
-            else
+            } else {
+                if (t.kept) {
+                    take_down(i, now_ms);
+                    set(i, TargetState::Waiting, Holder::None, "slot locked", now_ms, now_ms);
+                } else if (t.loaded) {
+                    take_down(i, now_ms);
+                    set(i, TargetState::Idle, Holder::None, "", now_ms);
+                }
                 drop_scene(i);
+            }
         }
         const TargetState s = t.status.state;
 
@@ -1140,11 +1627,14 @@ void SlotManager::tick(int64_t now_ms)
         if (!spec.yield_slots.empty()) {
             if (t.wanted && popup_blocks(i, now_ms)) {
                 if (s == TargetState::Acquiring || s == TargetState::Parked || s == TargetState::Shown ||
-                    s == TargetState::Lingering)
+                    s == TargetState::Lingering || t.kept || (t.loaded && !t.load_done)) {
+                    loss_hint_ = "yielded to a pop-up";
                     release(i, now_ms);
+                    loss_hint_.clear();
+                }
+                t.verdict = false;
                 if (t.status.state != TargetState::Waiting || t.status.reason != kPopupReason)
                     set(i, TargetState::Waiting, Holder::Stock, kPopupReason, now_ms, -1);
-                t.verdict = false;
                 continue;
             }
             if (s == TargetState::Waiting && t.status.reason == kPopupReason) {
@@ -1159,18 +1649,53 @@ void SlotManager::tick(int64_t now_ms)
             continue;
         }
 
+        /* Kept through a lock: mapped again once the slot is back, released
+         * when nothing wants it or after kKeepMs. */
+        if (t.kept) {
+            if (!t.wanted && loads(i)) {
+                log_info("target %s: not wanted: its kept scene 0x%llx stays fetched while a layer has preload 1",
+                         spec.name.c_str(), (unsigned long long)spec.scene_id);
+                t.kept = false;
+                t.loaded = t.load_done = true;
+                set(i, TargetState::Loaded, Holder::None, "", now_ms);
+            } else if (!t.wanted) {
+                take_down(i, now_ms);
+                set(i, TargetState::Idle, Holder::None, "", now_ms);
+            } else if (now_ms - t.kept_ms >= kKeepMs) {
+                log_info("target %s: slot 0x%llx locked %lld s: its kept scene 0x%llx released; asked for in full once "
+                         "the slot is back",
+                         spec.name.c_str(), (unsigned long long)spec.slot, (long long)((now_ms - t.kept_ms) / 1000),
+                         (unsigned long long)spec.scene_id);
+                take_down(i, now_ms);
+                set(i, TargetState::Waiting, Holder::None, "slot locked", now_ms, now_ms);
+            } else if (remap_due(i, now_ms)) {
+                remap(i, now_ms);
+            } else if (lock_trusted(i, now_ms)) {
+                poll_slots = true;
+            }
+            continue;
+        }
+        if (t.loaded) {
+            tick_loaded(i, now_ms, &poll_slots);
+            continue;
+        }
+
         switch (s) {
+        case TargetState::Loading:
+        case TargetState::Loaded:   /* its fetch taken down: tick_loaded no more */
         case TargetState::Unavailable:
             set(i, TargetState::Idle, Holder::None, "", now_ms);
             /* fall through - it may be requested at once */
         case TargetState::Idle: {
-            if (!t.wanted || settling)
+            if ((!t.wanted && !loads(i)) || settling)
                 break;
-            if (scene_busy(i)) {
+            if (t.wanted)
+                give_way(i, now_ms);
+            if (scene_busy(i) || (!t.wanted && scene_wanted(i))) {
                 set(i, TargetState::Waiting, Holder::None, "scene id in use by another target", now_ms, now_ms);
                 break;
             }
-            if (yields(i, now_ms)) {
+            if (t.wanted && yields(i, now_ms)) {
                 poll_slots = true;
                 break;
             }
@@ -1180,7 +1705,10 @@ void SlotManager::tick(int64_t now_ms)
                 poll_slots = true;
                 break;
             }
-            acquire(i, now_ms);
+            if (t.wanted)
+                acquire(i, now_ms);
+            else
+                load(i, now_ms);
             break;
         }
         case TargetState::Acquiring:
@@ -1189,16 +1717,21 @@ void SlotManager::tick(int64_t now_ms)
             if (t.unmapped_ms >= 0 && now_ms - t.unmapped_ms >= kNotMappedMs) {
                 not_mapped(i, now_ms);
             } else if (t.unmapped_ms < 0 && now_ms - t.since_ms >= kStartTimeoutMs) {
+                const bool accepted = port_->fetch_accepted(spec), stalled = accepted || t.no_fetch > 0;
                 port_->no_answer(spec, now_ms);
                 take_down(i, now_ms);
-                wait(i, Holder::None, true, "no answer from the display", now_ms);
+                if (stalled)
+                    stalled_fetch(i, accepted, now_ms);
+                wait(i, Holder::None, true, accepted ? "fetch accepted, never completed" : "no answer from the display",
+                     now_ms);
             } else {
                 port_->remind(spec, now_ms);
             }
             break;
         case TargetState::Parked:
             if (!t.wanted) {
-                release(i, now_ms);   /* nothing of it is on screen: no linger */
+                if (!loads(i) || !unmap(i, now_ms))
+                    release(i, now_ms);   /* nothing of it is on screen: no linger */
                 break;
             }
             poll_slots = true;
@@ -1222,7 +1755,8 @@ void SlotManager::tick(int64_t now_ms)
                 set(i, TargetState::Shown, Holder::Us, "", now_ms);
                 verify(i, now_ms);
             } else if (now_ms - t.since_ms >= spec.linger_ms) {
-                release(i, now_ms);
+                if (!loads(i) || !unmap(i, now_ms))
+                    release(i, now_ms);
             } else {
                 verify(i, now_ms);
             }
@@ -1246,7 +1780,9 @@ void SlotManager::tick(int64_t now_ms)
             const int slot = slot_status(spec.slot);
             bool ready;
             if (st.retry_ms >= 0) {
-                ready = now_ms >= st.retry_ms && !scene_busy(i);
+                if (t.wanted && now_ms >= st.retry_ms)
+                    give_way(i, now_ms);
+                ready = now_ms >= st.retry_ms && !scene_busy(i) && (t.wanted || !loads(i) || !scene_wanted(i));
             } else if (st.holder == Holder::Stock && t.contend) {
                 /* A contending layer arrived while yielding: retry on the ladder. */
                 wait(i, Holder::Stock, true, st.reason, now_ms);
@@ -1258,17 +1794,20 @@ void SlotManager::tick(int64_t now_ms)
             }
             if (!ready)
                 break;
-            if (!t.wanted) {
+            if (!t.wanted && !loads(i)) {
                 set(i, TargetState::Idle, Holder::None, "", now_ms);
                 break;
             }
             if (settling || now_ms - t.last_request_ms < gap(i) || !settled(i, now_ms))
                 break;
-            if (yields(i, now_ms) || lock_holds(i, now_ms)) {
+            if ((t.wanted && yields(i, now_ms)) || lock_holds(i, now_ms)) {
                 poll_slots = true;
                 break;
             }
-            acquire(i, now_ms);
+            if (t.wanted)
+                acquire(i, now_ms);
+            else
+                load(i, now_ms);
             break;
         }
         }
@@ -1291,10 +1830,19 @@ int64_t SlotManager::wake_in_ms(int64_t now_ms) const
         if (d > 0 && (best < 0 || d < best))
             best = d;
     };
-    if (available_since_ms_ >= 0)
+    if (available_since_ms_ >= 0) {
         at(available_since_ms_ + kSettleMs);
+        if (boot_hold_)
+            at(available_since_ms_ + kBootHoldMs);
+    }
     for (size_t i = 0; i < specs_.size(); i++) {
         const Target &t = t_[i];
+        if (t.kept) {
+            at(t.kept_ms + kKeepMs);
+            at(t.last_request_ms + kMinRequestGapMs);
+            at(slot_poll_ms_);
+            continue;
+        }
         switch (t.status.state) {
         case TargetState::Acquiring:
             if (port_->accepted_ms(specs_[i]) >= 0)
@@ -1308,6 +1856,13 @@ int64_t SlotManager::wake_in_ms(int64_t now_ms) const
             at(slot_poll_ms_);
             break;
         case TargetState::Lingering: at(t.since_ms + specs_[i].linger_ms); break;
+        case TargetState::Loading: at(t.since_ms + kStartTimeoutMs); break;
+        case TargetState::Loaded:
+            if (t.wanted)
+                at(t.last_request_ms + kMinRequestGapMs);
+            if (t.still_mapped_ms >= 0)
+                at(t.still_mapped_ms + kNotMappedMs);
+            break;
         case TargetState::Waiting:
             if (t.status.retry_ms >= 0)
                 at(std::max(t.status.retry_ms, t.last_request_ms + gap((int)i)));
@@ -1315,7 +1870,7 @@ int64_t SlotManager::wake_in_ms(int64_t now_ms) const
                 at(slot_poll_ms_);
             break;
         case TargetState::Idle:
-            if (t.wanted)
+            if (t.wanted || loads((int)i))
                 at(t.last_request_ms + gap((int)i));
             break;
         case TargetState::Shown:
@@ -1328,10 +1883,21 @@ int64_t SlotManager::wake_in_ms(int64_t now_ms) const
         if (t.unmapped_ms >= 0)
             at(t.unmapped_ms + kNotMappedMs);
         auto r = released_.find(specs_[i].scene_id);
-        if (t.wanted && r != released_.end() && !settled((int)i, now_ms))
+        if ((t.wanted || loads((int)i)) && r != released_.end() && !settled((int)i, now_ms))
             at(r->second + kConfirmMs);
     }
     return best;
+}
+
+bool SlotManager::at_rest() const
+{
+    for (size_t i = 0; i < specs_.size(); i++) {
+        const Target &t = t_[i];
+        if (t.status.state != TargetState::Idle || t.wanted || loads((int)i) || t.requested || t.loaded || t.kept ||
+            t.remap || t.unmapped_ms >= 0 || t.verdict)
+            return false;
+    }
+    return true;
 }
 
 void SlotManager::verify(int i, int64_t now_ms)
@@ -1340,7 +1906,9 @@ void SlotManager::verify(int i, int64_t now_ms)
     TargetStatus &st = t.status;
     const TargetSpec &spec = specs_[i];
     auto s = subs_.find(spec.scene_id);
-    const Rendering r = subscribed(spec.scene_id) ? Rendering::Verified : sub_lines_ ? Rendering::Checking : Rendering::Unobservable;
+    const bool watched = sub_lines_ && watching(t, now_ms);
+    const Rendering r =
+        subscribed(spec.scene_id) ? Rendering::Verified : watched ? Rendering::Checking : Rendering::Unobservable;
     if (r != st.rendering) {
         if (r == Rendering::Verified) {
             const auto &first = *s->second.begin();
@@ -1353,6 +1921,10 @@ void SlotManager::verify(int i, int64_t now_ms)
             t.check_ms = now_ms;
             log_warn("target %s: shown, and its renderer is not subscribed to scene 0x%llx", spec.name.c_str(),
                      (unsigned long long)spec.scene_id);
+        } else if (r == Rendering::Unobservable && sub_lines_) {
+            log_info("target %s: shown, its renderer's subscription to scene 0x%llx not verified: the RAMSES console "
+                     "has not been live since its fetch, so a subscription would not have been read",
+                     spec.name.c_str(), (unsigned long long)spec.scene_id);
         } else if (r == Rendering::Unobservable && !unobservable_logged_) {
             unobservable_logged_ = true;
             log_warn("target %s: renderer subscription not observable: no RAMSES subscription line read since "
@@ -1360,6 +1932,7 @@ void SlotManager::verify(int i, int64_t now_ms)
                      spec.name.c_str());
         }
         st.rendering = r;
+        status_gen_++;
     }
     if (r != Rendering::Checking || st.state != TargetState::Shown || now_ms - t.check_ms < kVerifyMs ||
         !spec.follows.empty())
@@ -1377,12 +1950,60 @@ void SlotManager::verify(int i, int64_t now_ms)
      * next acquire publishes it again (a fresh offer); then, now and again, the framework reconnected */
     if (t.recoveries >= 2)
         drop_scene(i);
-    if (on_renderer_stuck && t.recoveries % kReconnectAfter == 0)
-        on_renderer_stuck(now_ms);
+    if (t.recoveries % kReconnectAfter == 0)
+        reconnect(i, "no renderer subscription through " + std::to_string(t.recoveries) + " recoveries in a row", now_ms);
     if (t.recoveries == 1)
         set(i, TargetState::Waiting, Holder::None, reason, now_ms, now_ms);
     else
         wait(i, Holder::None, true, reason, now_ms);
+}
+
+void SlotManager::stalled_fetch(int i, bool accepted, int64_t now_ms)
+{
+    Target &t = t_[i];
+    const TargetSpec &spec = specs_[i];
+    t.no_fetch++;
+    /* A load nothing wants never reconnects: the framework serves the
+     * shown targets too. */
+    if (t.wanted)
+        t.stuck++;
+    const bool fresh = t.no_fetch >= 2 && t.scene;
+    log_warn("INCIDENT target %s stalled: %s in %lld ms, %d in a row; %s; asking again on the ladder",
+             spec.name.c_str(),
+             accepted ? "fetch accepted but never completed" : "no answer after a fetch accepted and never completed",
+             (long long)kStartTimeoutMs, t.no_fetch,
+             fresh ? "republishing its scene: unpublished, published fresh at the next request" : "its scene kept");
+    if (fresh)
+        drop_scene(i);
+    if (t.wanted && t.stuck % kReconnectAfter == 0)
+        reconnect(i, std::to_string(t.stuck) + " stalled fetches in a row", now_ms);
+}
+
+void SlotManager::reconnect(int i, const std::string &why, int64_t now_ms)
+{
+    if (!on_renderer_stuck)
+        return;
+    if (now_ms - reconnect_ms_ < kReconnectGapMs) {
+        log_warn("target %s: %s; the RAMSES framework was reconnected %lld s ago: not again before %lld s",
+                 specs_[i].name.c_str(), why.c_str(), (long long)((now_ms - reconnect_ms_) / 1000),
+                 (long long)(kReconnectGapMs / 1000));
+        return;
+    }
+    reconnect_ms_ = now_ms;
+    log_warn("INCIDENT target %s reconnecting the RAMSES framework: %s", specs_[i].name.c_str(), why.c_str());
+    on_renderer_stuck(now_ms);
+}
+
+bool SlotManager::boot_holds(int64_t now_ms)
+{
+    if (!boot_hold_ || available_since_ms_ < 0)
+        return false;
+    if (now_ms - available_since_ms_ < kBootHoldMs)
+        return true;
+    boot_hold_ = false;
+    log_info("display: no stock HMI content mapped %lld s after the display service came up: requests go",
+             (long long)(kBootHoldMs / 1000));
+    return false;
 }
 
 std::string SlotManager::timing(int i, int64_t now_ms) const
@@ -1406,6 +2027,7 @@ void SlotManager::on_subscription(uint64_t scene, bool subscribed, bool unknown,
                                   int64_t now_ms)
 {
     sub_lines_++;
+    status_gen_++;
     const int i = by_published(scene);
     const std::string who = guid.empty() ? std::string("(no guid)") : guid;
     const char *what = subscribed ? "subscribed to" : "unsubscribed from";
@@ -1421,16 +2043,28 @@ void SlotManager::on_subscription(uint64_t scene, bool subscribed, bool unknown,
         sub.asked = false;
     } else {
         subs.erase(who);
+        t_[i].watch_ms = now_ms;
     }
     log_info("renderer %s: %s scene 0x%llx (target %s)%s", who.c_str(), what, (unsigned long long)scene,
              specs_[i].name.c_str(), timing(i, now_ms).c_str());
+}
+
+bool SlotManager::watching(const Target &t, int64_t now_ms) const
+{
+    if (!console_live_since)
+        return true;
+    const int64_t since = console_live_since(now_ms);
+    return since >= 0 && since <= t.watch_ms;
 }
 
 void SlotManager::on_renderer_gone(const std::string &guid, int64_t now_ms)
 {
     for (auto &kv : subs_)
         if (kv.second.erase(guid)) {
+            status_gen_++;
             const int i = by_published(kv.first);
+            if (i >= 0)
+                t_[i].watch_ms = now_ms;
             log_warn("renderer %s: gone, and with it its subscription to scene 0x%llx%s", guid.c_str(),
                      (unsigned long long)kv.first, i >= 0 ? timing(i, now_ms).c_str() : "");
         }
@@ -1469,16 +2103,49 @@ std::string SlotManager::rendering_text(int i, int64_t now_ms) const
         std::snprintf(b, sizeof b, "renderer not subscribed for %lld ms", (long long)(now_ms - t.check_ms));
         return b;
     case Rendering::Unobservable: return "renderer subscription not observable";
-    default: return t.scene && !t.requested ? "scene published" : "";
+    default:
+        return t.kept     ? "scene kept fetched through the slot's lock"
+               : t.loaded ? "scene fetched, not mapped (preload)"
+               : t.scene && !t.requested ? "scene published"
+                                         : "";
+    }
+}
+
+std::string SlotManager::rendering_state(int i) const
+{
+    const Target &t = t_[i];
+    switch (t.status.rendering) {
+    case Rendering::Verified: {
+        auto s = subs_.find(specs_[i].scene_id);
+        return (s == subs_.end() || s->second.empty()) ? "rendered"
+                                                       : "rendered:" + s->second.begin()->first;
+    }
+    case Rendering::Checking: return "checking";
+    case Rendering::Unobservable: return "unobservable";
+    default:
+        return t.kept ? "kept" : t.loaded ? "loaded" : t.scene && !t.requested ? "published" : "";
     }
 }
 
 std::string SlotManager::renderer_text(int64_t now_ms) const
 {
-    const std::string console = console_text ? "renderer console: " + console_text(now_ms) + "\n" : std::string();
+    std::string console = console_text ? "renderer console: " + console_text(now_ms) + "\n" : std::string();
+    if (console_live_since) {
+        const int64_t since = console_live_since(now_ms);
+        console += since < 0 ? "renderer console: quiet: a missing subscription is not counted\n"
+                             : "renderer console: live for " + std::to_string((now_ms - since) / 1000) + " s\n";
+    }
     if (!sub_lines_)
         return "renderer: subscription not observable: no RAMSES subscription line read since start\n" + console;
     return "renderer: " + std::to_string(sub_lines_) + " subscription lines read since start\n" + console;
+}
+
+std::string SlotManager::renderer_state(int64_t now_ms) const
+{
+    std::string s = std::to_string(sub_lines_);
+    if (console_live_since)
+        s += console_live_since(now_ms) < 0 ? "|quiet" : "|live";
+    return s + "\n";
 }
 
 }  // namespace crs

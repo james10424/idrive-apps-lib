@@ -9,57 +9,36 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <condition_variable>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
 #include <deque>
 #include <mutex>
+#include <thread>
+#include <vector>
 
 namespace cld {
 
 int log_verbose;
-int log_errors;
+std::atomic<int> log_errors{0};
 const char *log_name = "cluster-demo";
+
+static int open_file(const char *path, int flags, mode_t mode) { return open(path, flags, mode); }
+LogFileCalls log_file_calls = {open_file, ::write, ::rename};
 
 namespace {
 const size_t BACKLOG = 60;
+const size_t FILE_QUEUE_MAX = 256;
 std::mutex lines_mutex;
 std::deque<std::string> lines;   /* the newest BACKLOG lines */
 uint64_t lines_total;            /* sequence number of the newest line */
 
-/* The log file (log_to_file), under file_mutex. */
-std::mutex file_mutex;
-int file_fd = -1;
-std::string file_path;
-size_t file_max, file_size;
+/* A file system that is read-only, full or over quota. */
+bool dropped(int err) { return err == EROFS || err == ENOSPC || err == EDQUOT; }
 
-/* Opens file_path for appending and takes its size; under file_mutex. */
-bool file_open()
+std::string format_file_line(char level, const char *text)
 {
-    file_fd = open(file_path.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
-    if (file_fd < 0)
-        return false;
-    struct stat st;
-    file_size = fstat(file_fd, &st) == 0 ? (size_t)st.st_size : 0;
-    return true;
-}
-
-/* The one warning, straight to stderr (log() would come back here), and
- * file logging off; under file_mutex. */
-void file_fail(const char *what, int err)
-{
-    std::fprintf(stderr, "W %s: log file %s: %s: %s; logging to the journal only\n", log_name, file_path.c_str(),
-                 what, strerror(err));
-    if (file_fd >= 0)
-        close(file_fd);
-    file_fd = -1;
-}
-
-/* Under file_mutex. */
-void file_write(char level, const char *text)
-{
-    if (file_fd < 0)
-        return;
     struct timespec ts;
     clock_gettime(CLOCK_REALTIME, &ts);
     std::string line = utc_time((int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000);
@@ -68,23 +47,220 @@ void file_write(char level, const char *text)
     line += ' ';
     line += text;
     line += '\n';
-    if (file_size > 0 && file_size + line.size() > file_max) {
-        close(file_fd);
-        file_fd = -1;
-        if (rename(file_path.c_str(), (file_path + ".1").c_str()) != 0) {
-            file_fail("rename", errno);
-            return;
+    return line;
+}
+
+void warn_file_fail(const std::string &path, const char *what, int err)
+{
+    std::fprintf(stderr, "W %s: log file %s: %s: %s; logging to the journal only\n", log_name, path.c_str(), what,
+                 strerror(err));
+}
+
+/* Writes lines to path, rotating to path.1 before any line that would pass
+ * max_bytes. Opens and closes the file per flush batch so no descriptor stays
+ * open across shutdown read-only remounts. Sets *disable on non-droppable
+ * errors; returns whether at least the last line was written. */
+bool write_batch(const std::string &path, size_t max_bytes, const std::vector<std::string> &batch, bool *disable)
+{
+    *disable = false;
+    struct stat st;
+    size_t size = stat(path.c_str(), &st) == 0 ? (size_t)st.st_size : 0;
+    bool wrote = false;
+    std::string joined;
+    for (size_t i = 0; i < batch.size();) {
+        if (size > 0 && size + batch[i].size() > max_bytes) {
+            if (log_file_calls.rename_file(path.c_str(), (path + ".1").c_str()) != 0) {
+                const int err = errno;
+                if (!dropped(err)) {
+                    warn_file_fail(path, "rename", err);
+                    *disable = true;
+                    return false;
+                }
+                i++;
+                continue;
+            }
+            size = 0;
         }
-        if (!file_open()) {
-            file_fail("open", errno);
+        size_t j = i + 1;
+        size_t len = batch[i].size();
+        while (j < batch.size() && size + len + batch[j].size() <= max_bytes) {
+            len += batch[j].size();
+            j++;
+        }
+        const char *data = batch[i].data();
+        if (j - i > 1) {
+            joined.clear();
+            joined.reserve(len);
+            for (size_t k = i; k < j; k++)
+                joined += batch[k];
+            data = joined.data();
+        }
+        const int fd = log_file_calls.open_file(path.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+        if (fd < 0) {
+            const int err = errno;
+            if (!dropped(err)) {
+                warn_file_fail(path, "open", err);
+                *disable = true;
+                return false;
+            }
+            i = j;
+            continue;
+        }
+        const ssize_t n = log_file_calls.write_file(fd, data, len);
+        const int err = n < 0 ? errno : ENOSPC;   /* a short write: the file system is full */
+        /* a short write's part taken back, so the next line starts on its own;
+         * should that fail too, the part stays (the if only checks the result) */
+        if (n > 0 && n != (ssize_t)len && ftruncate(fd, (off_t)size) != 0) {
+        }
+        close(fd);
+        if (n != (ssize_t)len) {
+            if (!dropped(err)) {
+                warn_file_fail(path, "write", err);
+                *disable = true;
+                return false;
+            }
+            i = j;
+            continue;
+        }
+        size += (size_t)n;
+        wrote = true;
+        i = j;
+    }
+    return wrote;
+}
+
+/* Async writer for the log file (log_to_file): decouples flash I/O from
+ * callers (including I/O threads) while keeping bounded memory and draining
+ * cleanly before process exit. */
+struct FileWriter {
+    std::mutex mu;
+    std::condition_variable cv;
+    std::condition_variable idle_cv;
+    bool on = false;
+    bool stopping = false;
+    bool busy = false;
+    std::string path;
+    size_t max_bytes = 0;
+    std::deque<std::string> queue;
+    std::atomic<bool> active_{false};
+    std::thread thread;
+
+    ~FileWriter()
+    {
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            stopping = true;
+            active_.store(false, std::memory_order_release);
+        }
+        cv.notify_all();
+        if (thread.joinable())
+            thread.join();
+    }
+
+    void flush()
+    {
+        std::unique_lock<std::mutex> lock(mu);
+        idle_cv.wait(lock, [this] { return queue.empty() && !busy; });
+    }
+
+    void enqueue(char level, const char *text)
+    {
+        if (!active_.load(std::memory_order_acquire))
             return;
+        std::string line = format_file_line(level, text);
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            if (!on || stopping)
+                return;
+            if (queue.size() < FILE_QUEUE_MAX)
+                queue.push_back(std::move(line));
+        }
+        cv.notify_one();
+    }
+
+    bool configure(const std::string &new_path, size_t new_max, const char *name, const char *version)
+    {
+        flush();
+        std::string cur_path;
+        size_t cur_max = 0;
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            path = new_path;
+            max_bytes = new_max;
+            on = !new_path.empty() && !stopping;
+            active_.store(on, std::memory_order_release);
+            queue.clear();
+            if (!on)
+                return false;
+            cur_path = path;
+            cur_max = max_bytes;
+        }
+        char start_text[256];
+        std::snprintf(start_text, sizeof start_text, "start: %s%s%s, pid %d", name, version && *version ? " " : "",
+                      version ? version : "", (int)getpid());
+        std::vector<std::string> first(1, format_file_line('I', start_text));
+        bool disable = false;
+        const bool ok = write_batch(cur_path, cur_max, first, &disable);
+        std::lock_guard<std::mutex> lock(mu);
+        if (disable) {
+            on = false;
+            active_.store(false, std::memory_order_release);
+            return false;
+        }
+        if (on && !stopping && !thread.joinable())
+            thread = std::thread([this] { run(); });
+        return ok;
+    }
+
+    void run()
+    {
+        std::vector<std::string> batch;
+        for (;;) {
+            std::string cur_path;
+            size_t cur_max = 0;
+            {
+                std::unique_lock<std::mutex> lock(mu);
+                cv.wait(lock, [this] { return stopping || !queue.empty(); });
+                if (queue.empty()) {
+                    if (stopping)
+                        break;
+                    continue;
+                }
+                if (!on) {
+                    queue.clear();
+                    idle_cv.notify_all();
+                    continue;
+                }
+                busy = true;
+                cur_path = path;
+                cur_max = max_bytes;
+                batch.clear();
+                while (!queue.empty()) {
+                    batch.push_back(std::move(queue.front()));
+                    queue.pop_front();
+                }
+            }
+            bool disable = false;
+            write_batch(cur_path, cur_max, batch, &disable);
+            {
+                std::lock_guard<std::mutex> lock(mu);
+                if (disable) {
+                    on = false;
+                    active_.store(false, std::memory_order_release);
+                    queue.clear();
+                }
+                busy = false;
+                if (queue.empty())
+                    idle_cv.notify_all();
+            }
         }
     }
-    if (write(file_fd, line.data(), line.size()) != (ssize_t)line.size()) {
-        file_fail("write", errno);
-        return;
-    }
-    file_size += line.size();
+};
+
+FileWriter &file_writer()
+{
+    static FileWriter w;
+    return w;
 }
 }  // namespace
 
@@ -98,7 +274,7 @@ int64_t now_ms()
 void log(char level, const char *fmt, ...)
 {
     if (level == 'E')
-        log_errors++;
+        log_errors.fetch_add(1, std::memory_order_relaxed);
     char line[1024];
     va_list ap;
     va_start(ap, fmt);
@@ -112,8 +288,7 @@ void log(char level, const char *fmt, ...)
             lines.pop_front();
         lines_total++;
     }
-    std::lock_guard<std::mutex> lock(file_mutex);
-    file_write(level, line);
+    file_writer().enqueue(level, line);
 }
 
 size_t log_file_cap(long kb)
@@ -127,23 +302,12 @@ size_t log_file_cap(long kb)
 
 bool log_to_file(const std::string &path, size_t max_bytes, const char *name, const char *version)
 {
-    std::lock_guard<std::mutex> lock(file_mutex);
-    if (file_fd >= 0)
-        close(file_fd);
-    file_fd = -1;
-    file_path = path;
-    file_max = max_bytes;
-    if (path.empty())
-        return false;
-    if (!file_open()) {
-        file_fail("open", errno);
-        return false;
-    }
-    char line[256];
-    std::snprintf(line, sizeof line, "start: %s%s%s, pid %d", name, version && *version ? " " : "",
-                  version ? version : "", (int)getpid());
-    file_write('I', line);
-    return file_fd >= 0;
+    return file_writer().configure(path, max_bytes, name, version);
+}
+
+void log_flush_file()
+{
+    file_writer().flush();
 }
 
 std::string utc_time(int64_t unix_ms)

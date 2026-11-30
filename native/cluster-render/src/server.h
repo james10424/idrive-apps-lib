@@ -14,6 +14,8 @@
 
 #include <poll.h>
 
+#include <functional>
+#include <deque>
 #include <map>
 #include <string>
 #include <vector>
@@ -45,10 +47,20 @@ public:
 
     size_t clients() const { return clients_.size(); }
     std::string status_text(int64_t now_ms) const;
+    /* Stable state signature of status_text() (no ticking ages or routine
+     * periodic counts), used to avoid rewriting status.txt when unchanged. */
+    std::string status_key(int64_t now_ms) const;
+    uint64_t status_generation() const { return status_gen_; }
     /* Where the scene files clients name may come from (scene_file.h). */
     void set_scene_files(const SceneFiles &where) { scene_files_ = where; }
     /* The drop-ins' lines for the status (ServiceConfig::drop_ins). */
-    void set_drop_ins(const std::vector<std::string> &lines) { drop_ins_ = lines; }
+    void set_drop_ins(const std::vector<std::string> &lines)
+    {
+        drop_ins_ = lines;
+        status_gen_++;
+    }
+    /* The remembered ceiling's line for the status (CeilingMemory). */
+    std::function<std::string()> ceiling_text;
 
 private:
     struct Client {
@@ -57,16 +69,51 @@ private:
         std::string app;
         RecvBuffer in;
         std::string out;
+        size_t out_off = 0;
         std::map<uint32_t, uint32_t> refs;            /* the client's ref -> layer or scene content id */
         std::map<uint32_t, uint32_t> assets;          /* the client's ref -> asset id */
-        std::map<uint32_t, std::string> layer_sent;   /* by ref: the state line last sent */
-        std::map<std::string, std::string> target_sent;
+        struct LayerSent {
+            bool valid = false;
+            LayerState state = LayerState::Hidden;
+            std::string reason;
+        };
+        struct TargetSent {
+            bool valid = false;
+            TargetState state = TargetState::Idle;
+            Holder holder = Holder::None;
+            Rendering rendering = Rendering::None;
+            int64_t retry_ms = -1;
+            std::string reason;
+        };
+        std::map<uint32_t, LayerSent> layer_sent;       /* by ref: the state last sent */
+        std::vector<TargetSent> target_sent;            /* by target index: the status last sent */
         std::map<std::string, std::string> host_sent;   /* by hosted target: its host event last sent */
         uint64_t host_gen = 0;                          /* the Server's hosts_gen_ it was compared with */
+        std::map<std::string, std::string> hosting_sent;   /* by target: its last hosting event (its host from layers) */
         std::map<uint32_t, std::string> frame_error;  /* by ref: the last frame error sent */
-        std::string budget_sent;
+        bool budget_sent_valid = false;
+        uint64_t budget_cap_sent = 0;
+        std::string budget_reason_sent;
+        uint32_t fps_cap_sent = 0;   /* the fps of its last fps_cap event; 0: none or none sent */
         bool closing = false;
+        /* Descriptors it passed, not taken by an op yet (oldest first). */
+        std::deque<int> fds;
+        /* By video layer ref: its shared frames (PROTOCOL.md "Shared frames"). */
+        struct Shm {
+            uint8_t *map = nullptr;
+            size_t size = 0, slot_bytes = 0;
+            unsigned slots = 0;
+            uint64_t frames = 0;   /* taken from it */
+        };
+        std::map<uint32_t, Shm> shm;
     };
+    /* A shared frame buffer for video layer ref, from the oldest descriptor
+     * c passed ("shm"); and its slot k as the layer's next frame ("slot" or S). */
+    void op_shm(Client &c, uint32_t ref, Layer *l, const cr::Json &j);
+    void op_slot(Client &c, uint32_t ref, Layer *l, const cr::Json &j, int64_t now_ms);
+    void on_slot(Client &c, const char *body, size_t n, int64_t now_ms);
+    void handle_slot(Client &c, uint32_t ref, Layer *l, unsigned k, int64_t now_ms);
+    static void unmap(Client::Shm *m);
 
     void accept_client(int64_t now_ms);
     void read_client(Client &c, int64_t now_ms);
@@ -84,16 +131,29 @@ private:
     std::string scene_reason(const Client &c, uint32_t layer) const;
     void op_layer(Client &c, const cr::Json &j, int64_t now_ms);
     void op_asset(Client &c, const cr::Json &j);
+    void op_canvas(Client &c, const cr::Json &j);
+    void op_value(Client &c, const cr::Json &j);
+    void op_font(Client &c, const cr::Json &j);
+    /* A layer in a canvas with a depth-stencil buffer may test the stencil. */
+    bool stencil_ok(const LayerParams &p) const;
     /* A scene file on a target (PROTOCOL.md "Scene files"), and its edits. */
     void op_scene(Client &c, const cr::Json &j);
     void op_cutout(Client &c, const cr::Json &j);
     void op_edit(Client &c, uint32_t ref, const cr::Json &j);
-    /* The scene ref hosts a target (PROTOCOL.md "host"). */
+    /* The scene ref, or with into the client's layers there, hosts a target
+     * (PROTOCOL.md "host", "Hosting from layers"). */
     void op_host(Client &c, uint32_t ref, const cr::Json &j);
+    void op_unhost(Client &c, uint32_t ref, const cr::Json &j);
+    /* For the status and the log: owner's host from layers of target
+     * hosted, and whether it is live or why not. */
+    std::string layer_host_text(int hosted, uint64_t owner) const;
     /* set, uniform, bind, part, transform, animate and stop. */
     void op_on_layer(Client &c, const std::string &op, uint32_t ref, Layer *l, const cr::Json &j);
     void op_uniform(Client &c, uint32_t ref, Layer *l, const cr::Json &j);
     bool apply(Layer *l, const cr::Json &j, std::string *err);
+    /* The app name of the client with this id; "?" for none. */
+    std::string app_of(uint64_t id) const;
+    std::string format_status(int64_t now_ms, bool live) const;
 
     Compositor *comp_;
     SlotManager *slots_;
@@ -109,6 +169,10 @@ private:
      * counts each time they were made again (report()). */
     std::map<std::string, std::string> hosts_;
     uint64_t hosts_serial_ = 0, hosts_gen_ = 0;
+    /* The others_fps requests as last logged (report()). */
+    std::vector<Compositor::FpsRequest> fps_requests_last_;
+    std::string fps_requests_;
+    uint64_t status_gen_ = 0;
 };
 
 }  // namespace crs

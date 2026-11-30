@@ -38,6 +38,9 @@ struct AccessUnit {
 
 class NalReader {
 public:
+    static const size_t kMaxNalBytes = 4u << 20;
+    static const size_t kMaxAuBytes = 4u << 20;
+
     /* Called once per complete access unit; `data` is valid only during the
      * call, and the sink must not call back into the reader. */
     using Sink = std::function<void(const AccessUnit &)>;
@@ -47,6 +50,13 @@ public:
      * unit is delivered now. An access unit with no slice yet (SPS and PPS
      * sent on their own) is held and joins the next one. */
     void push(const uint8_t *data, size_t len, bool end_of_au, const Sink &sink);
+
+    /* Feeds one already-framed NAL unit (starting at its header byte, without
+     * an Annex-B start code), bypassing the Annex-B byte scan. */
+    void push_nal(const uint8_t *nal, size_t len, const Sink &sink);
+
+    /* Completes the current access unit if it holds at least one VCL slice. */
+    void end_au(const Sink &sink);
 
     /* End of stream: the buffered tail is the last NAL unit. Delivers the last
      * access unit and empties the reader. */

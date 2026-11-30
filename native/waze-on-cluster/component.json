@@ -1,10 +1,10 @@
 {
   "id": "waze-on-cluster",
   "kind": "tool",
-  "version": "0.10.0",
+  "version": "0.14.23",
   "license": "GPL-3.0-or-later",
-  "title": "Waze on cluster",
-  "description": "Runs the Waze on cluster map in the background. It is installed with the Waze on cluster app, which you use to control it.",
+  "title": "Maps on cluster",
+  "description": "Runs the cluster map in the background. It is installed with the Maps on cluster app, which you use to control it.",
   "requires": {
     "mgu-deploy": "0.7.17",
     "cluster-render": "0.5.3"
@@ -69,6 +69,11 @@
       "mode": "0644"
     },
     {
+      "path": "coding.js",
+      "from": "patch/coding.js",
+      "mode": "0644"
+    },
+    {
       "path": "patchd.js",
       "from": "patch/patchd.js",
       "mode": "0644"
@@ -76,6 +81,16 @@
     {
       "path": "recovery.js",
       "from": "patch/recovery.js",
+      "mode": "0644"
+    },
+    {
+      "path": "inmem.js",
+      "from": "patch/inmem.js",
+      "mode": "0644"
+    },
+    {
+      "path": "libwocpatch.so",
+      "from": "build/target/libwocpatch.so",
       "mode": "0644"
     },
     {
@@ -193,10 +208,6 @@
       "runsInSafeMode": true
     },
     {
-      "name": "waze-on-cluster-capture.service",
-      "from": "systemd/waze-on-cluster-capture.service"
-    },
-    {
       "name": "waze-on-cluster-journal.service",
       "from": "systemd/waze-on-cluster-journal.service"
     },
@@ -243,10 +254,6 @@
       "target": "multi-user.target"
     },
     {
-      "unit": "waze-on-cluster-capture.service",
-      "target": "multi-user.target"
-    },
-    {
       "unit": "waze-on-cluster-journal.timer",
       "target": "timers.target"
     },
@@ -265,6 +272,11 @@
       "unit": "carplay.service",
       "name": "50-waze-on-cluster.conf",
       "from": "systemd/carplay.service.d/50-waze-on-cluster.conf"
+    },
+    {
+      "unit": "aapd.service",
+      "name": "50-waze-on-cluster.conf",
+      "from": "systemd/aapd.service.d/50-waze-on-cluster.conf"
     }
   ],
   "recmgr": [
@@ -287,7 +299,6 @@
     "waze-on-cluster.service",
     "waze-on-cluster-patchd.service",
     "waze-on-cluster-recovery.service",
-    "waze-on-cluster-capture.service",
     "waze-on-cluster-journal.service"
   ]
 }

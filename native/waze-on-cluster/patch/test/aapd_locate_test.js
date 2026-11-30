@@ -30,7 +30,7 @@ var REF_SHA = '6880f54c3abba40c1368f2bf254c77bd4a169323c0d4cab8f9662a7c912dcf89'
  * with and the sites it still finds. */
 var BUILDS = {};
 BUILDS[REF_SHA] = { name: 'aapd 22.39.3 (ID7 P18_23w44)', buildId: '2dfb9881706bff435b05f621486e8eb8b6c55984', version: '22.39.3',
-    sites: { gate: 0x998bd, call: 0x1d43eb, guard: 0x1d3f5d, screen: 0x15b440 } };
+    sites: { gate: 0x998bd, call: 0x1d43eb, guard: 0x1d3f53, screen: 0x15b440, readystart: 0x1d3bbf } };
 BUILDS.a7971d64fc0feb4e48942441dc76a67d6df282b56cb5d64e92248ff83f18d62e = { name: 'aapd 23.16.5 (ID8)', buildId: 'ef291b7185f210a24d8e68855d94d44e9f32cb62',
     version: '23.16.5', sites: { screen: 0x180c50 },
     refused: { gate: 'gate: variant check not found', call: 'self-start: onNewNavigationStatus string not found',
@@ -57,7 +57,7 @@ paths.forEach(function (p) {
             (loc.ok ? 'located' : 'refused: ' + loc.reason) + '\n');
         return;
     }
-    var bad = locator.EDITS.filter(function (e) {
+    var bad = locator.EDITS.concat(['readystart'].filter(function (k) { return want.sites[k] !== undefined; })).filter(function (e) {
         var r = loc[e];
         if (want.sites[e] !== undefined) return !r.ok || r.offset !== want.sites[e] || r.state !== 'original';
         return r.ok || r.reason !== want.refused[e];
@@ -76,13 +76,18 @@ if (!REF) {
 }
 var LOC = locator.locate(REF);
 ok('reference: the stock and patched bytes of every edit', LOC.ok && json(locator.EDITS.map(function (e) { return [LOC[e].stock, LOC[e].patched]; })) === json([
-    ['83bb1c02000001', '83bb1c02000002'], ['e800f8ffff', 'e840fbffff'], ['0f848d000000', 'e98e00000090'],
+    ['83bb1c02000001', '83bb1c02000002'], ['e800f8ffff', 'e840fbffff'], ['837b3802740a837b44020f848d000000', '807b4100740a837b38020f858d000000'],
     ['660fefc0ebe1662e0f1f840000000000', '83f802740b660fefc0ebdc0f1f440000']]), json(LOC));
+ok('reference: no site for the config path (the plan redirects aapd\'s reads of it)', !('confpath' in LOC) && locator.SITES.indexOf('confpath') < 0, json(locator.SITES));
+ok('reference: the ready start, onAlternateVideoReady\'s end made a tail jump to requestStream', LOC.readystart.ok && LOC.readystart.offset === 0x1d3bbf &&
+    LOC.readystart.stock === '488b44240864483304252800000075074883c4185b5dc3' && LOC.readystart.patched === '4889ef4883c4185b5de9630300000f1f80000000006690' &&
+    LOC.readystart.state === 'original', json(LOC.readystart));
 
-function patchAll(b, loc) { locator.EDITS.forEach(function (e) { Buffer.from(loc[e].patched, 'hex').copy(b, loc[e].offset); }); return b; }
+/* Every site the patch in memory writes. */
+function patchAll(b, loc) { locator.SITES.forEach(function (e) { Buffer.from(loc[e].patched, 'hex').copy(b, loc[e].offset); }); return b; }
 (function () {
     var p = patchAll(Buffer.from(REF), LOC), loc = locator.locate(p);
-    ok('patched build: the same sites, each read patched, the same edits', loc.ok && locator.EDITS.every(function (e) {
+    ok('patched build: the same sites, each read patched, the same edits', loc.ok && locator.SITES.every(function (e) {
         return loc[e].offset === LOC[e].offset && loc[e].state === 'patched' && loc[e].patched === LOC[e].patched;
     }), json(loc));
     var mixed = Buffer.from(REF);
@@ -90,6 +95,16 @@ function patchAll(b, loc) { locator.EDITS.forEach(function (e) { Buffer.from(loc
     loc = locator.locate(mixed);
     ok('one edit patched: located, that edit patched, the others original', loc.ok && loc.call.state === 'patched' && loc.gate.state === 'original' &&
         loc.guard.state === 'original' && loc.screen.state === 'original', json(loc));
+    /* The patch releases up to 0.10.10 wrote: requestStream's second test a
+     * jmp, which reads outdated, with this release's stock and patched
+     * bytes over the whole test. */
+    var old = patchAll(Buffer.from(REF), LOC);
+    REF.copy(old, LOC.readystart.offset, LOC.readystart.offset, LOC.readystart.offset + LOC.readystart.len);
+    REF.copy(old, LOC.guard.offset, LOC.guard.offset, LOC.guard.offset + 10);
+    Buffer.from('e98e00000090', 'hex').copy(old, LOC.guard.offset + 10);
+    loc = locator.locate(old);
+    ok('the earlier release\'s patch: located, the guard outdated, the same edits', loc.ok && loc.guard.state === 'outdated' &&
+        loc.guard.stock === LOC.guard.stock && loc.guard.patched === LOC.guard.patched && loc.gate.state === 'patched', json(loc));
 })();
 
 /* ---- mutation helpers (ELF program headers, .eh_frame_hdr, rel32) ------- */
@@ -157,10 +172,22 @@ var FIELD = REF.readUInt32LE(LOC.gate.offset + 2);
 var CODING_LEA = find('488db3' + LOC.gate.stock.slice(4, 12));
 var CODING = func(CODING_LEA);
 var CMD_CALL = callersOf(RS)[0];
-var LDO = LOC.guard.offset + 6 + REF.readInt32LE(LOC.guard.offset + 2);
+/* G: requestStream's opening test (16 bytes), its jump at G + 10. */
+var G = LOC.guard.offset;
+var LDO = G + 16 + REF.readInt32LE(G + 12);
 var STREAMING = find('c7442408' + '02000000', LDO, RS_FN.end);
 var SS_STORE = find('895738', SS, func(SS).end);
 var MARK = find('c74344' + '01000000', LDO, RS_FN.end);
+function named(name) { var at = cstrStart(name); return func(leasIn({ off: LOADS[0].off, end: LOADS[0].size }).filter(function (l) { return l.to === at; })[0].at); }
+var READY = named('AlternateDisplays::onAlternateVideoReady()'), END = named('AlternateDisplays::onEndSession()');
+var SUBSCRIBE = named('AlternateDisplays::subscribeEvents()'), INIT = named('Application::initAlternateDisplays()');
+var READY_SUB = callsIn(READY).filter(function (c) { return c.to === SUBSCRIBE.off; })[0];
+var GATE_FLAG = REF.readUInt32LE(PREP_CALL + 7);
+var INIT_TEST = find('80bb' + REF.toString('hex', PREP_CALL + 7, PREP_CALL + 11) + '00', INIT.off, INIT.end);
+var NAV_TEST = (function () {
+    for (var p = 0; p + 5 <= LOADS[0].size; p++) if (REF[p] === 0xe9 && relTo(REF, p + 1, p + 5) === LOC.call.onNav) return find('80b8' + REF.toString('hex', PREP_CALL + 7, PREP_CALL + 11) + '00', p - 0x40, p);
+    return -1;
+})();
 var UNAVAILABLE = find('c7442418' + '00000000', LOC.call.offset - 32, LOC.call.offset);
 var AVAILABLE = find('c7442418' + '01000000', ONNAV.off, ONNAV.end);
 /* The variant converter: the function whose jump table maps raw 9 to class 0. */
@@ -187,11 +214,13 @@ var LOADER = (function () {
     return null;
 })();
 ok('mutation anchors found in the reference', [GATE_FN, SCREEN_FN, PREP, KOMBI, K_CALL, CODING, CONV, VICTIM, SHORT, LOADER].every(Boolean) &&
-    [CODING_LEA, CMD_CALL, STREAMING, SS_STORE, MARK, UNAVAILABLE, AVAILABLE, SWITCH].every(function (x) { return x >= 0; }) &&
+    [CODING_LEA, CMD_CALL, STREAMING, SS_STORE, MARK, UNAVAILABLE, AVAILABLE, SWITCH, INIT_TEST, NAV_TEST].every(function (x) { return x >= 0; }) &&
+    [READY, END, SUBSCRIBE, INIT].every(Boolean) &&
     func(CMD_CALL).off !== RS_FN.off && CONV.off < SWITCH);
 
-var EXPECT = {}; locator.EDITS.forEach(function (e) { EXPECT[e] = LOC[e].offset; });
-function sites(loc) { var s = {}; locator.EDITS.forEach(function (e) { s[e] = loc[e].offset; }); return s; }
+var EXPECT = {}; locator.SITES.forEach(function (e) { EXPECT[e] = LOC[e].offset; });
+function sites(loc) { var s = {}; locator.SITES.forEach(function (e) { s[e] = loc[e].offset; }); return s; }
+var CONF = REF.indexOf(Buffer.from('\0/etc/aapd.conf\0', 'latin1')) + 1;
 function shifted(d) { var s = {}; Object.keys(EXPECT).forEach(function (k) { s[k] = EXPECT[k] + d; }); return s; }
 function moved(over) { var s = JSON.parse(json(EXPECT)); Object.keys(over).forEach(function (k) { s[k] = over[k]; }); return s; }
 function appendString(b, s) { return Buffer.concat([b, Buffer.from('\0' + s + '\0', 'latin1')]); }
@@ -222,8 +251,21 @@ var CASES = [
         phdrs(out).forEach(function (p) {
             out.writeUInt32LE(p.off + pad, p.hdr + 8);
             if (p.type !== 6) { out.writeUInt32LE(p.va + 0x400000, p.hdr + 16); out.writeUInt32LE(p.va + 0x400000, p.hdr + 24); }
-            if (p.type === 2) for (var o = p.off + pad; o + 16 <= p.off + pad + p.size && out.readUInt32LE(o) !== 0; o += 16) {
-                if (out.readUInt32LE(o) === 7 || out.readUInt32LE(o) === 23) out.writeUInt32LE(out.readUInt32LE(o + 8) + 0x400000, o + 8);
+            if (p.type === 2) {
+                var tag = {};
+                for (var o = p.off + pad; o + 16 <= p.off + pad + p.size && out.readUInt32LE(o) !== 0; o += 16) {
+                    tag[out.readUInt32LE(o)] = out.readUInt32LE(o + 8);
+                    if (out.readUInt32LE(o) === 7 || out.readUInt32LE(o) === 23) out.writeUInt32LE(out.readUInt32LE(o + 8) + 0x400000, o + 8);
+                }
+                /* each relocation moves with the image: its place, and a
+                 * relative one's address */
+                [[7, 8], [23, 2]].forEach(function (t) {
+                    if (tag[t[0]] === undefined) return;
+                    for (var r = offOf(tag[t[0]]) + pad; r + 24 <= offOf(tag[t[0]]) + pad + tag[t[1]]; r += 24) {
+                        out.writeUInt32LE(out.readUInt32LE(r) + 0x400000, r);
+                        if (out.readUInt32LE(r + 8) === 8) out.writeUInt32LE(out.readUInt32LE(r + 16) + 0x400000, r + 16);
+                    }
+                });
             }
         });
         return out;
@@ -307,23 +349,18 @@ var CASES = [
     ['prepareCinemoConfiguration no longer calls the gate', function (b) { b.fill(0x90, PREP_CALL, PREP_CALL + 5); }, ['refused']],
 
     /* self-start */
-    ['requestStream far from its siblings', function (b) {
-        var len = RS_FN.end - RS_FN.off, name = cstrStart('AlternateDisplays::requestStream()');
-        plant(b, RS_FN.off, len, VICTIM.off);
-        leasIn(RS_FN).filter(function (x) { return x.to === name; }).forEach(function (x) { setRel(b, x.at + 3, x.at + 7, cstrStart('AlternateDisplays::stopStream()')); });
-        setRel(b, CMD_CALL + 1, CMD_CALL + 5, VICTIM.off);
-    }, ['refused'], null, 'near'],
-    ['requestStream not called by onStreamCommandChanged', function (b) { setRel(b, CMD_CALL + 1, CMD_CALL + 5, SS); }, ['refused'], null, 'rs-called'],
+    /* cross-checks that protect no site the plan writes: not made */
+    ['requestStream not called by onStreamCommandChanged', function (b) { setRel(b, CMD_CALL + 1, CMD_CALL + 5, SS); }, ['correct']],
     ['a second guard in requestStream', function (b) {
         /* over 16 bytes of whole instructions (call ; mov ; call ; mov), its
          * first branch landing on the next instruction, its second on Ldo */
         var at = RS_FN.off + 0x40;
         while (!(REF[at] === 0xe8 && REF[at + 5] === 0x4c && REF[at + 8] === 0xe8 && REF[at + 13] === 0x48)) at++;
-        REF.copy(b, at, LOC.guard.offset - 10, LOC.guard.offset + 6);
+        REF.copy(b, at, G, G + 16);
         setRel(b, at + 12, at + 16, LDO);
     }, ['refused'], null, 'guard-once'],
-    ['the guard branches on not-equal', function (b) { b[LOC.guard.offset + 1] = 0x85; }, ['refused'], null, 'guard-form'],
-    ['the guard\'s branch points at the already-streaming path', function (b) { setRel(b, LOC.guard.offset + 2, LOC.guard.offset + 6, LOC.guard.offset + 6); }, ['refused']],
+    ['the guard branches on not-equal', function (b) { b[G + 11] = 0x85; }, ['refused'], null, 'guard-form'],
+    ['the guard\'s branch points at the already-streaming path', function (b) { setRel(b, G + 12, G + 16, G + 16); }, ['refused']],
     ['the already-streaming log not loaded', function (b) {
         var l = leasIn(RS_FN).filter(function (x) { return /Already streaming/.test(cstr(x.to)); })[0];
         setRel(b, l.at + 3, l.at + 7, cstrStart('Cinemo navigation status received'));
@@ -371,11 +408,26 @@ var CASES = [
         var at = cstrStart('AlternateDisplays19setNaviStreamStatus');
         b.write('aapd::navigation::AlternateDisplays::setNaviStreamStatus(int)\0', at, 'latin1');
         setRel(b, LOADER.lea + 3, LOADER.lea + 7, at);
-    }, ['refused'], null, 'ss-name'],
-    ['the guard compares with 3 first', function (b) { b[LOC.guard.offset - 7] = 3; }, ['refused']],
-    ['the guard\'s first branch lands elsewhere', function (b) { b[LOC.guard.offset - 5] = 0x0c; }, ['refused']],
-    ['the guard compares through another register second', function (b) { b[LOC.guard.offset - 3] = 0x7a; }, ['refused']],
-    ['the guard compares one field twice', function (b) { b[LOC.guard.offset - 2] = b[LOC.guard.offset - 8]; }, ['refused']],
+    }, ['correct']],
+    ['the guard compares with 3 first', function (b) { b[G + 3] = 3; }, ['refused']],
+    ['the guard\'s first branch lands elsewhere', function (b) { b[G + 5] = 0x0c; }, ['refused']],
+    ['the guard compares through another register second', function (b) { b[G + 7] = 0x7a; }, ['refused']],
+    ['the guard compares one field twice', function (b) { b[G + 8] = b[G + 2]; }, ['refused']],
+    ['requestStream tests another object than its own', function (b) { b[find('4889fb', RS_FN.off, G) + 2] = 0xf3; }, ['refused'], null, 'guard-this'],
+    ['onAlternateVideoReady sets its ready flag twice', function (b) {
+        var st = find('c6454101', READY.off, READY.end);
+        Buffer.from('c64541019090', 'hex').copy(b, st - 8);
+    }, ['refused'], null, 'ready-flag'],
+    ['onAlternateVideoReady sets no ready flag', function (b) { b[find('c6454101', READY.off, READY.end) + 3] = 2; }, ['refused']],
+    ['onAlternateVideoReady does not subscribe to the stream commands', function (b) {
+        var c = callsIn(READY).filter(function (x) { return x.to === SUBSCRIBE.off; })[0];
+        setRel(b, c.at + 1, c.at + 5, SS);
+    }, ['refused'], null, 'ready-subscribe'],
+    ['onEndSession clears another flag', function (b) { b[find('c6434100', END.off, END.end) + 2] = 0x42; }, ['refused'], null, 'end-resets'],
+    ['onEndSession leaves the focus mode', function (b) { b[find('c7434402000000', END.off, END.end) + 3] = 1; }, ['refused'], null, 'end-resets'],
+    ['the patched guard tests another flag than the ready flag', function (b) { patchAll(b, LOC); b[G + 2] = 0x40; }, ['refused'], null, 'guard-ready'],
+    ['initAlternateDisplays tests another flag than the gate\'s', function (b) { b.writeUInt32LE(GATE_FLAG + 4, INIT_TEST + 2); }, ['refused'], null, 'gate-gates-alt'],
+    ['onNewNavigationStatus reached without a test of the gate\'s result', function (b) { b.writeUInt32LE(GATE_FLAG + 4, NAV_TEST + 2); }, ['correct']],
     ['setNaviStreamStatus stores the status elsewhere', function (b) { b[SS_STORE + 2] = 0x3c; }, ['refused'], null, 'ss-field'],
     ['requestStream passes another status than STREAMING', function (b) { b[STREAMING + 4] = 3; }, ['refused'], null, 'streaming'],
     ['requestStream marks another field', function (b) { b[MARK + 2] = 0x48; }, ['refused'], null, 'mark'],
@@ -383,7 +435,7 @@ var CASES = [
         var at = cstrStart('AlternateDisplays19setNaviStreamStatus');
         b.write('void aapd::navigation::AlternateDisplays::setNaviStreamStatus(const StreamTypes&)\0', at, 'latin1');
         setRel(b, LOADER.lea + 3, LOADER.lea + 7, at);
-    }, ['refused'], null, 'ss-name'],
+    }, ['correct']],
     ['onNewNavigationStatus calls setNaviStreamStatus twice', function (b) {
         var c = callsIn(ONNAV).filter(function (x) { return x.at < LOC.call.offset && x.to !== SS && Math.abs(x.to - RS) > 0x10000; });
         setRel(b, c[c.length - 1].at + 1, c[c.length - 1].at + 5, SS);
@@ -406,6 +458,32 @@ var CASES = [
         setRel(b, l[0].at + 3, l[0].at + 7, cstrStart('AlternateDisplays::stopStream()'));
     }, ['correct', 'refused']],
 
+    /* the config path: no site, so whatever the build does with its string
+     * (aapd 23.16.5 holds /etc/aapd.conf beside /etc/aapd_bmw_m.conf) is no
+     * reason to refuse it */
+    ['the config path twice', function (b) { return appendString(b, '/etc/aapd.conf'); }, ['correct']],
+    ['8 bytes of the config path in code', function (b) { b.write('/etc/aap', VICTIM.off + 0x80, 'latin1'); }, ['correct']],
+    ['the config path the head of a longer path', function (b) { return appendString(b, '/etc/aapd.conf.d/x'); }, ['correct']],
+    ['the config path the tail of another string', function (b) { b[CONF - 1] = 0x78; }, ['correct']],
+
+    /* the ready start */
+    ['onAlternateVideoReady with another frame', function (b) { b[READY.off + 12] = 0x28; }, ['without ready start'], null, 'ready-frame'],
+    ['onAlternateVideoReady without its subscribe call (the guard\'s ready flag unconfirmed)', function (b) { b.fill(0x90, READY_SUB.at, READY_SUB.at + 5); }, ['refused']],
+    ['onAlternateVideoReady subscribing another object', function (b) { b[READY_SUB.at - 1] = 0xdf; }, ['without ready start'], null, 'ready-this'],
+    ['onAlternateVideoReady\'s stack check of another slot', function (b) { b[LOC.readystart.offset + 4] = 0x10; }, ['without ready start'], null, 'ready-tail'],
+    ['onAlternateVideoReady\'s stack check failing elsewhere', function (b) { b[LOC.readystart.offset + 23] = 0x90; }, ['without ready start'], null, 'ready-tail'],
+    ['a branch into onAlternateVideoReady\'s end', function (b) {
+        Buffer.from('e900000000', 'hex').copy(b, VICTIM.off + 0x90);
+        setRel(b, VICTIM.off + 0x91, VICTIM.off + 0x95, LOC.readystart.offset + 9);
+    }, ['without ready start'], null, 'ready-into'],
+    ['a branch onto onAlternateVideoReady\'s end', function (b) {
+        Buffer.from('e900000000', 'hex').copy(b, VICTIM.off + 0x90);
+        setRel(b, VICTIM.off + 0x91, VICTIM.off + 0x95, LOC.readystart.offset);
+    }, ['without ready start'], null, 'ready-into'],
+
+    ['onAlternateVideoReady\'s stack check by sub (a newer gcc)', function (b) { b[LOC.readystart.offset + 7] = 0x2b; }, ['without ready start'], null, 'ready-tail'],
+    ['onAlternateVideoReady\'s stack check jumping further', function (b) { b[LOC.readystart.offset + 15] = 0x09; }, ['without ready start'], null, 'ready-tail'],
+
     /* the build */
     ['a dynamic relocation over the gate', function (b) {
         var shoff = b.readUInt32LE(0x28), n = b.readUInt16LE(0x3c);
@@ -418,8 +496,16 @@ var CASES = [
     ['no function table', function (b) { var eh = phdrs(b).filter(function (p) { return p.type === 0x6474e550; })[0]; b[eh.off] = 2; }, ['refused']],
 ];
 
-var tally = { correct: 0, refused: 0, WRONG: 0 }, proved = {};
-function outcome(loc, want) { return !loc.ok ? 'refused' : json(sites(loc)) === json(want) ? 'correct' : 'WRONG'; }
+var tally = { correct: 0, 'without ready start': 0, refused: 0, WRONG: 0 }, proved = {};
+/* refused: an edit the plan needs not located; without ready start: the
+ * edits where they are and the ready start not located (planned without
+ * it); correct: every site where it is; WRONG: a site elsewhere. */
+function outcome(loc, want) {
+    if (locator.EDITS.some(function (e) { return !loc[e].ok; })) return 'refused';
+    var got = sites(loc);
+    if (!loc.readystart.ok) { got.readystart = want.readystart; return json(got) === json(want) ? 'without ready start' : 'WRONG'; }
+    return json(got) === json(want) ? 'correct' : 'WRONG';
+}
 CASES.forEach(function (t) {
     var b = Buffer.from(REF), out;
     try { out = t[1](b) || b; } catch (e) { ok(t[0] + ': mutation built', false, e.message); return; }
@@ -429,12 +515,12 @@ CASES.forEach(function (t) {
         'allowed ' + t[2].join('/') + (loc.ok ? '; got ' + json(sites(loc)) + ', want ' + json(want) : ''));
     if (!t[4]) return;
     var wloc = locator.locate(out, { off: [t[4]] }), without = outcome(wloc, want);
-    proved[t[4]] = proved[t[4]] || without !== 'refused';
-    ok('  with ' + t[4] + ' off: ' + (without === 'correct' ? 'patched' : without === 'WRONG' ? 'patched at the wrong sites' : 'refused (' + wloc.reason + ')'), without !== 'refused');
+    proved[t[4]] = proved[t[4]] || without !== got;
+    ok('  with ' + t[4] + ' off: ' + (without === 'refused' ? 'refused (' + wloc.reason + ')' : without === 'WRONG' ? 'patched at the wrong sites' : without), without !== got);
 });
 var unproved = locator.CHECKS.filter(function (c) { return !proved[c]; });
-ok('every cross-check alone refuses a mutation (' + locator.CHECKS.length + ' checks)', !unproved.length, 'unproved: ' + unproved.join(', '));
+ok('every check alone decides a mutation (' + locator.CHECKS.length + ' checks)', !unproved.length, 'unproved: ' + unproved.join(', '));
 ok('the reference with every check off: the same sites', json(sites(locator.locate(REF, { off: locator.CHECKS }))) === json(EXPECT));
-process.stdout.write('\n' + CASES.length + ' mutations: ' + tally.correct + ' located correctly, ' + tally.refused + ' refused, ' + tally.WRONG + ' located wrongly\n');
+process.stdout.write('\n' + CASES.length + ' mutations: ' + tally.correct + ' located correctly, ' + tally['without ready start'] + ' without the ready start, ' + tally.refused + ' refused, ' + tally.WRONG + ' located wrongly\n');
 process.stdout.write(fails ? ('\n' + fails + ' check(s) failed\n') : '\nall checks passed\n');
 process.exit(fails ? 1 : 0);

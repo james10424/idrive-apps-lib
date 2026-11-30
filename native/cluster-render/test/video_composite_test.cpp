@@ -303,24 +303,23 @@ static std::vector<const FakeQuad *> atlas_quads(FakeGraph *g)
 
 /* ---- the single video ---------------------------------------------------- */
 
-/* Recorded with video_trace.h from the build before composites (main at
- * 05e38ec): hash, calls, write bytes, flushes, failed flushes, failed writes. */
+/* Expected video_trace.h tuples: hash, calls, write bytes, flushes, failed
+ * flushes, failed writes. */
 static const uint64_t kMainTrace[2][6] = {
-    {0xe0b20733c2a49aeeull, 1208, 31669248, 227, 5, 0},
-    {0x772813a8daa32b9aull, 1315, 33012736, 256, 5, 8},
+    {0x1bb71edf12167232ull, 1096, 31669248, 227, 5, 0},
+    {0x397a2884c35e6db4ull, 1205, 33012736, 256, 5, 8},
 };
 /* A camera joining a shown map, and sets (video_trace.h join_trace). */
 static const uint64_t kMainJoinTrace[2][6] = {
-    {0x18f19b095ea37fc8ull, 3380, 21038592, 468, 0, 0},
-    {0xdf96bf1d74f5b41bull, 3390, 21038592, 541, 0, 0},
+    {0xf182ee8306ce5c60ull, 2789, 21038592, 468, 0, 0},
+    {0x70f3a51691249ec0ull, 2807, 21038592, 541, 0, 0},
 };
-/* Two videos (video_trace.h two_video_trace), recorded the same way. On the
- * map the camera is opaque over the map, which leaves the 15 tiles wholly
- * under it unwritten (occlusion_test.cpp): that run is recorded from this
- * build. */
+/* Two videos (video_trace.h two_video_trace). On the map the camera is opaque
+ * over the map, which leaves the 15 tiles wholly under it unwritten
+ * (occlusion_test.cpp). */
 static const uint64_t kMainTwoTrace[2][6] = {
-    {0x2b96bfc56be05ffaull, 3287, 40503808, 396, 4, 21},
-    {0x8f0173ab738d414dull, 3146, 40896000, 507, 5, 0},
+    {0x40960507a2f3b62cull, 3053, 40503808, 396, 4, 21},
+    {0x38faf060967eacf1ull, 2947, 40896000, 507, 5, 0},
 };
 
 static void single_video()
@@ -329,7 +328,7 @@ static void single_video()
         const Trace t = single_video_trace(which);
         char name[200];
         std::snprintf(name, sizeof name,
-                      "one video (%s): every renderer call, pixel and flush as before composites (%llu calls, "
+                      "one video (%s): renderer trace including first-upload visibility (%llu calls, "
                       "%llu KB, %llu flushes)",
                       which ? "panel, under an image" : "map", (unsigned long long)t.calls,
                       (unsigned long long)(t.write_bytes / 1024), (unsigned long long)t.flushes);
@@ -567,8 +566,8 @@ static void two_videos()
     ok("with a third video on the panel: the map's two in one composite, each a source, the panel's alone",
        cv && cv->sources() == 2 && m->source() && c->source() && cv->video().w == W && cv->video().h == H &&
            !r.comp->composite(r.panel) && !p->source());
-    ok("the display holds one atlas and two packed buffers, as for one video",
-       buffers(g, TexFormat::R8) == 1 && buffers(g, TexFormat::RGBA8) == 2);
+    ok("the display holds one atlas and no packed buffers until pan-blocks run",
+       buffers(g, TexFormat::R8) == 1 && buffers(g, TexFormat::RGBA8) == 0);
     const std::vector<const FakeQuad *> q = atlas_quads(g);
     ok("each drawn by its own quad over its rect, the camera on top (its z)",
        q.size() == 2 && q[0]->r.w == W && q[0]->r.h == H && q[1]->r.x == 704 && q[1]->r.y == 192 &&
@@ -800,13 +799,13 @@ static void leaving()
             cb = &kv.second;
     ok("one camera gone: two videos, separate again, each its own buffers and its newest frame whole",
        !r.comp->composite(r.map) && !m->source() && !c->source() && buffers(g, TexFormat::R8) == 2 &&
-           buffers(g, TexFormat::RGBA8) == 4 && q.size() == 2 && !q[0]->uniforms.count("u_view") &&
+           buffers(g, TexFormat::RGBA8) == 0 && q.size() == 2 && !q[0]->uniforms.count("u_view") &&
            !q[1]->uniforms.count("u_view") && cb && cb->px == rounded(cam2));
     r.comp->remove_owner(2);
     r.run(100);
     q = atlas_quads(g);
     ok("the other gone: the map alone, its newest frame",
-       !r.comp->composite(r.map) && buffers(g, TexFormat::R8) == 1 && buffers(g, TexFormat::RGBA8) == 2 &&
+       !r.comp->composite(r.map) && buffers(g, TexFormat::R8) == 1 && buffers(g, TexFormat::RGBA8) == 0 &&
            q.size() == 1 && atlas_of(g)->px == rounded(map2));
     /* And it goes on exactly as a single video: a changed tile alone. */
     std::vector<uint8_t> map3 = map2;

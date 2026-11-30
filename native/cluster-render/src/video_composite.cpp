@@ -28,11 +28,13 @@ uniform float u_opacity;
 varying vec2 v_uv;
 void main() {
     vec2 l = u_view.xy + v_uv * u_view.zw;
-    float th = u_size.y * 1.5;
+    vec2 inv = 1.0 / vec2(u_size.x, u_size.y * 1.5);
     vec2 c = clamp(vec2(l.x * 0.5 + 0.25, l.y * 0.5), u_view.xy * 0.5 + 0.5, (u_view.xy + u_view.zw) * 0.5 - 0.5);
-    float y = texture2D(u_image, vec2(l.x / u_size.x, clamp(l.y, u_view.y + 0.5, u_view.y + u_view.w - 0.5) / th)).r;
-    float u = texture2D(u_image, vec2(c.x / u_size.x, (u_size.y + c.y) / th)).r - 128.0 / 255.0;
-    float v = texture2D(u_image, vec2((u_size.x * 0.5 + c.x) / u_size.x, (u_size.y + c.y) / th)).r - 128.0 / 255.0;
+    float cx = c.x * inv.x;
+    float cy = (u_size.y + c.y) * inv.y;
+    float y = texture2D(u_image, vec2(l.x * inv.x, clamp(l.y, u_view.y + 0.5, u_view.y + u_view.w - 0.5) * inv.y)).r;
+    float u = texture2D(u_image, vec2(cx, cy)).r - 128.0 / 255.0;
+    float v = texture2D(u_image, vec2(0.5 + cx, cy)).r - 128.0 / 255.0;
     vec3 rgb = vec3(y + 1.402 * v, y - 0.344136 * u - 0.714136 * v, y + 1.772 * u);
     gl_FragColor = vec4(clamp(rgb, 0.0, 1.0), u_opacity);
 })";
@@ -47,26 +49,29 @@ uniform float u_opacity;
 varying vec2 v_uv;
 float byte_of(float s) { return floor(s * 255.0 + 0.5); }
 vec3 rgb565(float lo, float hi) {
-    float v = hi * 256.0 + lo;
-    float r = floor(v / 2048.0);
-    float g = floor(mod(v, 2048.0) / 32.0);
-    float b = mod(v, 32.0);
-    return vec3(r / 31.0, g / 63.0, b / 31.0);
+    float r = floor(hi * 0.125);
+    float g_hi = hi - r * 8.0;
+    float g_lo = floor(lo * 0.03125);
+    float b = lo - g_lo * 32.0;
+    float g = g_hi * 8.0 + g_lo;
+    return vec3(r * (1.0 / 31.0), g * (1.0 / 63.0), b * (1.0 / 31.0));
 }
 void main() {
     vec2 p = clamp(floor(u_view.xy + v_uv * u_view.zw), u_view.xy, u_view.xy + u_view.zw - 1.0);
-    vec2 blk = floor(p / 4.0);
+    vec2 blk = floor(p * 0.25);
     vec2 q = p - blk * 4.0;
-    vec2 tex = vec2(u_size.x * 0.5, u_size.y * 0.25);
-    vec4 e = texture2D(u_image, vec2(blk.x * 2.0 + 0.5, blk.y + 0.5) / tex);
-    vec4 s = texture2D(u_image, vec2(blk.x * 2.0 + 1.5, blk.y + 0.5) / tex);
+    vec2 inv_tex = vec2(2.0, 4.0) / u_size;
+    float ty = (blk.y + 0.5) * inv_tex.y;
+    vec4 e = texture2D(u_image, vec2((blk.x * 2.0 + 0.5) * inv_tex.x, ty));
+    vec4 s = texture2D(u_image, vec2((blk.x * 2.0 + 1.5) * inv_tex.x, ty));
     vec3 c0 = rgb565(byte_of(e.r), byte_of(e.g));
     vec3 c1 = rgb565(byte_of(e.b), byte_of(e.a));
     float row = byte_of(q.y < 1.0 ? s.r : q.y < 2.0 ? s.g : q.y < 3.0 ? s.b : s.a);
-    float div = q.x < 1.0 ? 1.0 : q.x < 2.0 ? 4.0 : q.x < 3.0 ? 16.0 : 64.0;
-    float sel = mod(floor(row / div), 4.0);
-    vec3 c = sel < 0.5 ? c0 : sel < 1.5 ? c1 : sel < 2.5 ? (2.0 * c0 + c1) / 3.0 : (c0 + 2.0 * c1) / 3.0;
-    gl_FragColor = vec4(c, u_opacity);
+    float mul = q.x < 1.0 ? 1.0 : q.x < 2.0 ? 0.25 : q.x < 3.0 ? 0.0625 : 0.015625;
+    float shifted = floor(row * mul);
+    float sel = shifted - floor(shifted * 0.25) * 4.0;
+    float w = sel < 0.5 ? 0.0 : sel < 1.5 ? 1.0 : sel < 2.5 ? (1.0 / 3.0) : (2.0 / 3.0);
+    gl_FragColor = vec4(mix(c0, c1, w), u_opacity);
 })";
 
 void blend_bytes(uint8_t *dst, const uint8_t *src, size_t n, uint32_t t, bool simd)
@@ -286,7 +291,8 @@ void CompositeVideo::add(uint32_t id, VideoLayer *src)
     src_.push_back(s);
     if (g_) {
         Source &n = src_.back();
-        if (make_quad(g_, n, false, 0) && (!p_.pan_blocks || make_quad(g_, n, true, block_buf_[block_bank_]))) {
+        if (make_quad(g_, n, false, 0) &&
+            (!p_.pan_blocks || !block_buf_[0] || make_quad(g_, n, true, block_buf_[block_bank_]))) {
             source_opacity(n);
             source_shows(n);
         }
@@ -427,30 +433,32 @@ bool CompositeVideo::arranged()
 {
     /* The drawn sources' order: where it changed, their overlaps are
      * composed again. */
-    std::vector<const Source *> drawn;
+    drawn_scratch_.clear();
     for (const Source &s : src_)
         if (s.drawn)
-            drawn.push_back(&s);
-    std::sort(drawn.begin(), drawn.end(), [](const Source *a, const Source *b) { return a->order < b->order; });
-    std::vector<uint32_t> ranking;
-    for (const Source *s : drawn)
-        ranking.push_back(s->id);
+            drawn_scratch_.push_back(&s);
+    std::sort(drawn_scratch_.begin(), drawn_scratch_.end(),
+              [](const Source *a, const Source *b) { return a->order < b->order; });
+    ranking_scratch_.clear();
+    for (const Source *s : drawn_scratch_)
+        ranking_scratch_.push_back(s->id);
     /* Those drawn before and now, in a new order (one shown or hidden is
      * composed by itself). */
     auto in = [](const std::vector<uint32_t> &v, uint32_t id) { return std::find(v.begin(), v.end(), id) != v.end(); };
-    std::vector<uint32_t> was, is;
+    was_scratch_.clear();
+    is_scratch_.clear();
     for (uint32_t id : ranking_)
-        if (in(ranking, id))
-            was.push_back(id);
-    for (uint32_t id : ranking)
+        if (in(ranking_scratch_, id))
+            was_scratch_.push_back(id);
+    for (uint32_t id : ranking_scratch_)
         if (in(ranking_, id))
-            is.push_back(id);
-    if (was != is)
+            is_scratch_.push_back(id);
+    if (was_scratch_ != is_scratch_)
         for (Source &s : src_)
             if (s.drawn)
                 s.full = true;
-    ranking_ = ranking;
-    const bool any = !drawn.empty();
+    ranking_.swap(ranking_scratch_);
+    const bool any = !drawn_scratch_.empty();
     if (any != drawn_)
         arrange(any, 0);
     const bool changed = scene_changed_;
@@ -497,13 +505,14 @@ void CompositeVideo::compose(int64_t now_ms)
             s.layer->took();
     }
     /* The drawn sources bottom first, and each dirty tile composed from them. */
-    std::vector<const Source *> drawn;
+    drawn_scratch_.clear();
     for (const Source &s : src_)
         if (s.drawn && s.rect.w && s.layer->newest())
-            drawn.push_back(&s);
-    std::sort(drawn.begin(), drawn.end(), [](const Source *a, const Source *b) { return a->order < b->order; });
-    std::vector<ComposeSource> cs;
-    for (const Source *s : drawn) {
+            drawn_scratch_.push_back(&s);
+    std::sort(drawn_scratch_.begin(), drawn_scratch_.end(),
+              [](const Source *a, const Source *b) { return a->order < b->order; });
+    cs_scratch_.clear();
+    for (const Source *s : drawn_scratch_) {
         ComposeSource c;
         c.atlas = s->layer->newest();
         c.w = s->layer->video().w;
@@ -512,8 +521,9 @@ void CompositeVideo::compose(int64_t now_ms)
         c.y = s->fy;
         c.clip = in_canvas(s->rect);
         c.alpha = alpha_of(s->opacity);
-        cs.push_back(c);
+        cs_scratch_.push_back(c);
     }
+    const std::vector<ComposeSource> &cs = cs_scratch_;
     uint8_t *canvas = nullptr;
     uint64_t tiles = 0;
     for (uint32_t ty = 0; ty < rows_; ty++)
@@ -657,17 +667,22 @@ void CompositeVideo::end_hidden()
 
 bool CompositeVideo::make_quad(Graph *g, Source &s, bool blocks, int bank)
 {
-    const float size[2] = {(float)p_.w, (float)p_.h}, zero = 0.0f;
+    const float size[2] = {(float)p_.w, (float)p_.h};
     int &q = blocks ? s.block_quad : s.atlas_quad;
-    /* New quads start at opacity 0 until the canvas is written: placed
-     * where the source is. */
-    s.placed = s.rect;
-    s.showing = s.drawn;
-    s.moved = s.composed = false;
-    s.quad_opacity = s.opacity;
-    q = g->quad(blocks ? block_effect_ : atlas_effect_, s.rect.w ? s.rect : clip_);
+    const bool lazy_block = blocks && s.atlas_quad != 0;
+    if (!lazy_block) {
+        /* New quads start at opacity 0 until the canvas is written: placed
+         * where the source is. */
+        s.placed = s.rect;
+        s.showing = s.drawn;
+        s.moved = s.composed = false;
+        s.quad_opacity = s.opacity;
+    }
+    const Rect r = lazy_block ? (s.placed.w ? s.placed : clip_) : (s.rect.w ? s.rect : clip_);
+    const float op = lazy_block && opaque_ ? s.quad_opacity * fade_ : 0.0f;
+    q = g->quad(blocks ? block_effect_ : atlas_effect_, r);
     if (!q || !g->texture(q, "u_image", blocks ? bank : atlas_buf_) ||
-        !g->uniform(q, "u_size", size, 2) || !g->uniform(q, "u_opacity", &zero, 1) || !g->show(q, false) ||
+        !g->uniform(q, "u_size", size, 2) || !g->uniform(q, "u_opacity", &op, 1) || !g->show(q, false) ||
         !g->order(q, s.order + (blocks ? 1 : 0)))
         return false;
     view_uniforms(s);
@@ -696,8 +711,14 @@ bool CompositeVideo::make_atlas_quads(Graph *g)
 bool CompositeVideo::make_block_quads(Graph *g)
 {
     for (Source &s : src_)
-        if (!make_quad(g, s, true, block_buf_[0]))
+        if (!make_quad(g, s, true, block_buf_[0])) {
+            for (Source &d : src_)
+                if (d.block_quad) {
+                    g->drop_quad(d.block_quad);
+                    d.block_quad = 0;
+                }
             return false;
+        }
     return true;
 }
 

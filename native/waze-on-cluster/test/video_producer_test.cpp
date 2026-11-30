@@ -11,7 +11,9 @@
  * again gets it whole, not as the same picture again. Over the FIFO (its
  * reader thread): a skipped frame's late picture comes at its slot, well
  * before the decode thread's 500 ms wait for a packet. picture_fps 0: every
- * frame gets a picture.
+ * frame gets a picture. Unseen (kUnseenFps): a frame decoded within the
+ * second after a picture has none, and gets it at once when the rate goes
+ * back to every frame.
  *
  * Linux only: the producer's pipes are pipe2's. */
 #include <arpa/inet.h>
@@ -78,6 +80,8 @@ struct Picture {
     int content = -1;
     bool same = false;
     int64_t at = 0;
+    size_t bytes = 0;        /* its atlas's */
+    woc::OutputPart part;    /* the part of the frame it is */
 };
 
 static Picture next_picture(VideoProducer &p, int timeout_ms)
@@ -89,9 +93,10 @@ static Picture next_picture(VideoProducer &p, int timeout_ms)
         struct pollfd pfd = {p.ready_fd(), POLLIN, 0};
         poll(&pfd, 1, (int)(end - now));
         uint64_t id = 0;
-        if (p.take(&frame, &id, &r.same)) {
+        if (p.take(&frame, &id, &r.same, &r.part)) {
             r.got = true;
             r.at = now_ms();
+            r.bytes = frame.size();
             r.content = r.same || frame.empty() ? -1 : frame[0];
             return r;
         }
@@ -121,7 +126,7 @@ struct Rtp {
     }
     ~Rtp() { close(fd); }
 
-    void send(const char *sps, bool idr, uint8_t content)
+    void send(const char *sps, bool idr, uint8_t content, bool mark_slice = true)
     {
         const std::string au = access_unit(sps, idr, content);
         ts += 3000;
@@ -134,7 +139,7 @@ struct Rtp {
             const bool slice = (au[start] & 0x1f) == 1 || (au[start] & 0x1f) == 5;
             std::string pkt(12, '\0');
             pkt[0] = (char)0x80;
-            pkt[1] = (char)(96 | (slice ? 0x80 : 0));
+            pkt[1] = (char)(96 | (mark_slice && slice ? 0x80 : 0));
             pkt[2] = (char)(seq >> 8);
             pkt[3] = (char)seq;
             seq++;
@@ -253,10 +258,122 @@ static void off()
     ok("off: none counted for picture_fps", p.take_paced() == 0);
 }
 
+/* hosted_vpp_scale: without set_part every frame whole; with it, from the
+ * next frame, the part at its size, said so by take(), keeping the stream
+ * live; unset, whole again. */
+static void parts()
+{
+    VideoConfig c = config(0);
+    c.udp_port = free_udp_port();
+    VideoProducer p(c);
+    Rtp rtp(c.udp_port);
+    rtp.send("1088x480", true, 30);
+    const Picture whole = next_picture(p, 2000);
+    ok("parts: none asked for, the whole frame", whole.got && !whole.part.set() && whole.bytes == 1088 * 720 &&
+                                                     whole.content == 30);
+    const woc::OutputPart want{24, 0, 1040, 480, 936, 432};
+    p.set_part(want);
+    const int64_t sent = now_ms();
+    rtp.send(nullptr, false, 31);
+    const Picture part = next_picture(p, 2000);
+    ok("parts: the next frame the part, at its size", part.got && part.part == want && part.bytes == 936 * 648 &&
+                                                          part.content == 31);
+    ok("parts: its frames keep the stream live", p.last_frame_ms() >= sent);
+    p.set_part(woc::OutputPart());
+    rtp.send(nullptr, false, 32);
+    const Picture again = next_picture(p, 2000);
+    ok("parts: unset, the whole frame again", again.got && !again.part.set() && again.bytes == 1088 * 720 &&
+                                                  again.content == 32);
+}
+
+/* Unseen (picture_pace.h kUnseenFps): every frame decoded, a picture a
+ * second; a frame decoded in between has none, and once the map is seen
+ * again (the rate back to every frame) its picture comes at once, not at
+ * the next frame. */
+static void unseen()
+{
+    VideoConfig c = config(0);
+    c.udp_port = free_udp_port();
+    VideoProducer p(c);
+    Rtp rtp(c.udp_port);
+    rtp.send("1088x480", true, 30);
+    ok("unseen: the first frame's picture", next_picture(p, 2000).content == 30);
+    p.set_picture_fps(woc::kUnseenFps);
+    rtp.send(nullptr, false, 31);
+    const Picture first = next_picture(p, 2000);
+    ok("unseen: the first frame after it its picture (the rate starts again)", first.got && first.content == 31);
+    rtp.send(nullptr, false, 32);
+    ok("unseen: the next frame, within the second, none", !next_picture(p, 300).got && decoded(p) == 3);
+    const int64_t seen = now_ms();
+    p.set_picture_fps(0);
+    const Picture now = next_picture(p, 2000);
+    ok("seen again: that frame's picture at once", now.got && now.content == 32 && now.at - seen < 200);
+    ok("seen again: every frame counted once", decoded(p) == 3);
+}
+
+/* Unmarked RTP slices flush on packet idle without waiting for the next frame's timestamp. */
+static void rtp_idle_flush()
+{
+    VideoConfig c = config(0);
+    c.udp_port = free_udp_port();
+    VideoProducer p(c);
+    Rtp rtp(c.udp_port);
+
+    const int64_t t0 = now_ms();
+    rtp.send("1088x480", true, 40, false);
+    const Picture p1 = next_picture(p, 500);
+    ok("rtp idle flush: unmarked IDR delivered without next frame", p1.got && p1.content == 40 && p1.at - t0 < 200);
+
+    const int64_t t1 = now_ms();
+    rtp.send(nullptr, false, 41, false);
+    const Picture p2 = next_picture(p, 500);
+    ok("rtp idle flush: unmarked P-slice delivered without next frame", p2.got && p2.content == 41 && p2.at - t1 < 200);
+    ok("rtp idle flush: each frame counted once", decoded(p) == 2);
+}
+
+/* Frames whose size differs from tex_width x tex_height (!sized) must neither
+ * leave ready_fd() permanently readable nor emit spurious repeats. */
+static void unsized()
+{
+    VideoConfig c = config(0);
+    c.tex_width = 0;
+    c.tex_height = 0;
+    c.udp_port = free_udp_port();
+    VideoProducer p(c);
+    Rtp rtp(c.udp_port);
+
+    auto wait_decoded = [&](unsigned long long want) {
+        const int64_t end = now_ms() + 2000;
+        while (now_ms() < end && decoded(p) < want)
+            sleep_ms(10);
+        return decoded(p) == want;
+    };
+
+    rtp.send("1088x480", true, 50);
+    ok("unsized: first !sized atlas frame decoded", wait_decoded(1));
+    struct pollfd pfd = {p.ready_fd(), POLLIN, 0};
+    std::vector<uint8_t> frame;
+    uint64_t id = 0;
+    bool same = false;
+    ok("unsized: !sized atlas does not wake ready_fd or publish",
+       poll(&pfd, 1, 50) == 0 && !p.take(&frame, &id, &same));
+
+    /* Identical second frame triggers Decoder's f.same while still !sized. */
+    rtp.send(nullptr, false, 50);
+    ok("unsized: second !sized same frame decoded", wait_decoded(2));
+    pfd.revents = 0;
+    ok("unsized: !sized same does not wake ready_fd or set repeat",
+       poll(&pfd, 1, 50) == 0 && !p.take(&frame, &id, &same));
+}
+
 int main()
 {
     off();
+    parts();
     over_udp();
     over_fifo();
+    unseen();
+    rtp_idle_flush();
+    unsized();
     return failures ? 1 : 0;
 }

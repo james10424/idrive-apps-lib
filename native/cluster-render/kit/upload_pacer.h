@@ -134,6 +134,29 @@ public:
     /* The bytes that may go now, as of the last ready(); negative: the
      * debt still to repay. Unlimited: INT64_MAX. */
     int64_t allowance() const { return rate() == 0 ? INT64_MAX : allowance_; }
+    /* Milliseconds from now_ms until ready() can return true; 0: ready now. */
+    int64_t wait_ms(int64_t now_ms) const
+    {
+        const int64_t r = rate();
+        if (r == 0 || allowance_ > 0)
+            return 0;
+        const int64_t base = source_ ? source_->last_ms_ : last_ms_;
+        if (base < 0)
+            return 0;
+        int64_t eff = r;
+        if (source_) {
+            if (source_->share_pct_ > 0 && source_->share_pct_ < 100)
+                eff = r * (int64_t)source_->share_pct_ / 100;
+        } else if (share_ && share_pct_ > 0 && share_pct_ < 100) {
+            eff = r * (int64_t)(100 - share_pct_) / 100;
+        }
+        if (eff <= 0)
+            return 1;
+        const int64_t need = 1 - allowance_;
+        const int64_t ms = need >= INT64_MAX / 1000 ? 1000 : (need * 1000 + eff - 1) / eff;
+        const int64_t rem = base + ms - now_ms;
+        return rem > 0 ? rem : 1;
+    }
     /* Charges bytes sent. Call ready() first, so the allowance is current. */
     void spend(uint64_t bytes)
     {

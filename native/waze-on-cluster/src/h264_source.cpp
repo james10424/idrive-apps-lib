@@ -88,10 +88,11 @@ bool H264Source::start(const std::string &path, const std::string &group, const 
 
 void H264Source::loop()
 {
-    std::vector<uint8_t> buf(64 * 1024);
+    std::vector<uint8_t> buf;
     while (running_.load()) {
         struct pollfd p[2] = {{fd_, POLLIN, 0}, {wake_[0], POLLIN, 0}};
-        int n = poll(p, 2, 500);
+        /* Data or stop()'s byte on wake_ wakes it; nothing else is waited for. */
+        int n = poll(p, 2, -1);
         if (n < 0) {
             if (errno == EINTR)
                 continue;
@@ -101,6 +102,8 @@ void H264Source::loop()
             break;
         if (!(p[0].revents & POLLIN))
             continue;
+        if (buf.empty())
+            buf.resize(64 * 1024);
         for (;;) {
             ssize_t r = read(fd_, buf.data(), buf.size());
             if (r > 0) {

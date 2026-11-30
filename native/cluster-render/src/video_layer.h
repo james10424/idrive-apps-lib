@@ -12,7 +12,13 @@
  * - fast motion whose exact write the byte budget cannot cover at once goes
  *   as 4x4 colour blocks into one of two persistent RGBA8 buffers drawn by a
  *   second quad (block_pack.h), and the exact atlas comes back with the next
- *   update the budget covers, or kRefineMs after the last packed one;
+ *   update the budget covers, or kRefineMs after the last packed one; with
+ *   always_packed the atlas is never written or shown: each update is
+ *   planned as an exact one would be (the noise filter, settle time and
+ *   tiles), and only the 4x4 blocks in its tiles that pack otherwise than
+ *   what the packed buffer holds are packed and written, in place in one
+ *   buffer (the whole buffer for a scene's first write, or after a failed
+ *   one), so a still map writes nothing;
  * - updates go on the frame clock's grid (frame_clock.h) and within the
  *   service's one byte budget (upload_pacer.h), shared by every layer;
  * - only the newest frame waits: a frame not yet written is replaced by each
@@ -65,7 +71,32 @@ struct VideoParams {
     uint32_t fps = 30;               /* updates a second at most; 0: no clock */
     bool pan_blocks = true;          /* packed fast motion; needs h a multiple of 4 */
     int stall_ms = 6000;             /* no frame for this long: not ready */
+    /* Every write packed, the first and a still picture's too, never the
+     * exact atlas; needs pan_blocks (without, off). */
+    bool always_packed = false;
+    /* Its target on screen again (on_screen_again): a frame that came before
+     * waits up to this long for a newer one before it is written (0: none). */
+    int fresh_ms = 0;
 };
+
+/* A host's edge (PROTOCOL.md "host"): the picture's rows kEdgeInset in
+ * from its top and its bottom drawn on past them, top px above its rect and
+ * bottom px below, blurred along the row by a Gaussian of sigma blur px (0:
+ * none) and darkened with the distance d from the rect to max(1/4, 1 - d /
+ * dim) (dim 0: not); the picture's own rows fade into them over fade px
+ * inside the rect. top and bottom 0: none. */
+struct VideoEdge {
+    uint32_t top = 0, bottom = 0, fade = 0, dim = 0, blur = 0;
+    bool on() const { return top || bottom; }
+    bool operator==(const VideoEdge &o) const
+    {
+        return top == o.top && bottom == o.bottom && fade == o.fade && dim == o.dim && blur == o.blur;
+    }
+    bool operator!=(const VideoEdge &o) const { return !(*this == o); }
+};
+/* The edge quads' effects: the atlas's colour and the packed blocks'. */
+extern const char *const kEdgeAtlasFragmentShader;
+extern const char *const kEdgeBlockFragmentShader;
 
 class VideoLayer : public Layer {
 public:
@@ -74,9 +105,13 @@ public:
      * caller's and two more; MGU has four cores). */
     static const int64_t kRefineMs = 250;
     static const unsigned kPackThreads = 3;
+    /* always_packed: rects a write at most, fewer than an exact write can
+     * take (1088x480: 204 tiles, up to 152 before it goes whole). */
+    static const size_t kPackedRects = 64;
 
     VideoLayer(uint32_t id, int target, uint64_t seq, crk::UploadPacer &pacer, int atlas_effect, int block_effect,
                const VideoParams &p, int64_t now_ms);
+    LayerKind layer_kind() const override { return LayerKind::Video; }
     const char *kind() const override { return "video"; }
     static const char *size_error(uint32_t w, uint32_t h);
     size_t frame_bytes() const { return atlas_bytes_; }
@@ -88,6 +123,10 @@ public:
      * counted and kept live as that frame would be, with nothing to copy and
      * no plan to make unless tiles are due to settle. */
     void repeat(int64_t now_ms);
+    /* The target flushes again after it did not: a frame waiting since
+     * before, once this layer has written one, waits up to fresh_ms for a
+     * newer one (PROTOCOL.md "fresh_ms"). Not for a composite's source. */
+    void on_screen_again(int64_t now_ms);
 
     bool ready(int64_t now_ms) const override;
     bool attach(Graph *g, int64_t now_ms, std::string *err) override;
@@ -101,13 +140,27 @@ public:
     int64_t wake_in_ms(int64_t now_ms) const override;
     std::string stats() const override;
     WriteStats write_stats() const override;
-    size_t buffer_bytes() const override
-    {
-        return g_ ? atlas_bytes_ + (p_.pan_blocks ? 2 * packed_.size() : 0) : 0;
-    }
+    uint64_t budget_holds() const override { return held_budget_; }
+    size_t buffer_bytes() const override;
     bool fades() const override { return true; }
 
     const VideoParams &video() const { return p_; }
+
+    /* Another client's layer asks for this one's bandwidth (PROTOCOL.md
+     * "Bandwidth for a layer"): updates at most cap a second while cap is
+     * below its own fps (or it has none), at its own fps with cap 0. Its
+     * params stay as the client set them. */
+    void cap_fps(uint32_t cap, int64_t now_ms);
+    /* The updates a second its clock allows now; 0: no clock. */
+    uint32_t clock_fps() const { return clock_.fps(); }
+
+    /* Its edge (none by default), within its target (the caller clamps
+     * it), drawn by these effects of the edge shaders above: two quads a
+     * kind, over the picture, shown with the atlas or the packed one. True
+     * when it changed. A turned layer's edge is drawn unturned. */
+    bool set_edge(const VideoEdge &e, int atlas_effect, int block_effect);
+    const VideoEdge &edge() const { return edge_; }
+    static const uint32_t kEdgeInset = 2;
 
     /* The atlas tiles (row by row, planner's) the next flush shows wholly
      * under opaque layers, given each tick before stage(); null: none. */
@@ -195,6 +248,7 @@ private:
     struct Staged {
         Kind kind = Kind::None;
         bool fresh = false, whole = false, refine = false, was_shown = false, was_parked = false;
+        bool packed = false;   /* an exact plan written as packed blocks (always_packed) */
         int next_bank = 0;
         size_t raw = 0, accepted = 0;
         int64_t offered_ms = 0;   /* when its frame was offered */
@@ -203,6 +257,8 @@ private:
 
     Stage stage_exact(int64_t now_ms, bool fresh);
     Stage stage_blocks(int64_t now_ms, bool fresh);
+    bool ensure_block_resources();
+    size_t write_packed(const std::vector<crk::PixelRect> &rects, bool whole, bool fill, bool *written);
     void show_blocks(bool on);
     void drop_objects();
     /* Whether a held tile no longer hidden differs from the newest frame past
@@ -226,14 +282,27 @@ private:
      * front_stale_: a whole write swapped the newest frame into shown_. */
     bool repeated_ = false, front_stale_ = false;
     int64_t front_ms_ = -1, shown_ms_ = -1, last_frame_ms_ = -1;
+    int64_t picture_ms_ = -1;   /* when front_'s picture came (offer, canvas_changed; not repeat) */
+    bool wrote_ = false;        /* written in a scene before the one it is attached to */
+    /* on_screen_again: the picture of picture_ms_ hold_from_ms_ waits until hold_until_ms_ (-1: none) */
+    int64_t hold_from_ms_ = -1, hold_until_ms_ = -1;
     bool have_ = false;
 
     int atlas_quad_ = 0, block_quad_ = 0;
+    VideoEdge edge_;
+    int edge_fx_[2] = {0, 0};
+    int edge_quad_[2][2] = {{0, 0}, {0, 0}};   /* [atlas, blocks][top, bottom] */
+    Rect edge_at_;                               /* the rect they were made for */
+    void make_edge_quads();
+    void drop_edge_quads();
     /* parked_: a failed exact write left the atlas unlike any frame; the
      * target holds its flushes until the next whole write. first_: the
      * scene's first write is still to go. source_: drawn by the composite. */
     bool buffer_stale_ = false, parked_ = false, first_ = false, source_ = false;
     std::vector<uint8_t> block_src_, packed_;
+    std::vector<uint8_t> block_mask_, block_scratch_;   /* always_packed's blocks to write, packed */
+    std::vector<crk::PixelRect> packed_out_;
+    std::vector<size_t> packed_open_, packed_next_;
     /* hidden_: the tiles hidden this tick (hiding_: any is). held_: tiles a
      * plan left unwritten under cover that differ from the frame past the
      * threshold (held_n_ of them); held_plan_ the last plan's. */
