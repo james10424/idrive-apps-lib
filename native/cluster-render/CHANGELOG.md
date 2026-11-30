@@ -2,7 +2,8 @@
 
 ## Unreleased
 
-No runtime change; build checks guard against timed-wait clock mismatches on iDrive 7.
+Build checks guard against timed-wait clock mismatches on iDrive 7.
+On iDrive 7, apps can open windows through every layer on the cluster with the new `cutout` op, so the cluster's own pop-ups (Check Control messages) show through a layout that covers the panel.
 
 ## 0.8.18
 
@@ -15,9 +16,6 @@ Cluster video, text, and scene rendering use less CPU, GPU, and memory while dra
 ## 0.8.16
 
 A drive that starts at an upload ceiling remembered from earlier drives writes within that ceiling from the first frame, which keeps the cluster from dropping the map every minute or so.
-A client can open a window through every layer on a target with the new
-`cutout` op, so the display's own pop-ups (the cluster's Check Control
-messages) show through a layout that covers the panel.
 
 ## 0.8.15
 

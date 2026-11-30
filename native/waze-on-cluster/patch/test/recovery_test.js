@@ -206,6 +206,7 @@ function makeWorld(opts) {
         wall: w.now.wall,
         bootTime: () => (w.bootAt === undefined ? require('../boot_id.js').bootTime() : w.bootAt),
         crashKey: () => w.crashKey,
+        after: (ms, fn) => { w.now.advance(ms); if (w.onAdvance) w.onAdvance(); setImmediate(fn); },
         log: (l) => w.logs.push(l),
     }, extra || {}));
     w.state = (name) => readJson(T[name].state);
@@ -935,6 +936,265 @@ test('an off gap never makes a start healthy after the service\'s own crash, a r
     await bootUp(t, 'D');
     assert.strictEqual(t.state('carplay').unknown, 1, 'a crash in the table: a start with no record');
     assert(/a crash in recmgr's table/.test(t.state('carplay').log.slice(-1)[0]), t.state('carplay').log.slice(-1)[0]);
+});
+
+/* Run fn with aapd also configured as an in-memory patch (as on the head
+ * unit), restoring inmem.TARGETS.aapd afterwards so disk-patch tests stay
+ * untouched. */
+async function withInmemAapd(w, kind, fn) {
+    const prev = { target: inmem.TARGETS.aapd.target, inputs: inmem.TARGETS.aapd.inputs, copies: inmem.TARGETS.aapd.copies };
+    try {
+        const tgt = w.T.aapd.target, conf = w.T.aapd.files[1], runConf = path.join(w.dir, 'run-aapd.conf');
+        const b = w.bin.aapd = synthetic('aapd-inmem-' + kind);
+        fs.writeFileSync(tgt, b.original, { mode: 0o755 });
+        fs.chmodSync(tgt, 0o755);
+        fs.writeFileSync(conf, CONF.original, { mode: 0o644 });
+        fs.chmodSync(conf, 0o644);
+        inmem.TARGETS.aapd.target = tgt;
+        inmem.TARGETS.aapd.inputs = [conf];
+        inmem.TARGETS.aapd.copies = [{ key: 'conf', run: runConf }];
+        const ap = inmem.paths('aapd'), plan = 'wocplan aapd-test\n' + kind + '\n';
+        const st = fs.statSync(tgt), cst = fs.statSync(conf);
+        fs.writeFileSync(ap.plan, plan);
+        fs.writeFileSync(ap.copies[0].state, CONF.patched);
+        fs.writeFileSync(ap.record, JSON.stringify({
+            v: 3, target: tgt, ino: st.ino, size: st.size, mtime: st.mtime.getTime(), sha256: sha(b.original),
+            planSha256: sha(Buffer.from(plan)), edits: ['gate'], args: ['--dpi', '180'],
+            inputs: [{ file: conf, ino: cst.ino, size: cst.size, mtime: cst.mtime.getTime(), sha256: sha(CONF.original) }],
+            copies: { conf: sha(CONF.patched) },
+            enabled: kind !== 'original', by: kind === 'original' ? 'user' : undefined,
+            proven: kind === 'proven', trial: kind === 'trial', at: new Date().toISOString(),
+        }) + '\n');
+        await fn();
+    } finally {
+        Object.assign(inmem.TARGETS.aapd, prev);
+    }
+}
+
+/* Simulate a cold boot on the firmware's unset build clock (2023-08-18):
+ * the boot step begins 3 s into boot; if stepAfterMs is a number, timemanager
+ * steps the wall clock to realStartWall + uptime at stepAfterMs after the
+ * step begins, and kernel /proc/stat btime (w.bootAt) moves with the clock to
+ * realStartWall. Optional deleteRestartAtMs deletes recmgr's restartInfo.xml
+ * during the wait (as recmgr does when it starts in parallel). */
+async function coldBoot(w, name, bootId, realStartWall, stepAfterMs, opts) {
+    opts = opts || {};
+    const FAKE_BOOT = Date.UTC(2023, 7, 18, 7, 36, 45);
+    const stepStartMono = w.now();
+    const uptimeAtStep = 3000;
+    w.now.setWall(FAKE_BOOT + uptimeAtStep);
+    w.bootAt = FAKE_BOOT;
+    let stepped = false, deleted = false;
+    w.onAdvance = () => {
+        const elapsed = w.now() - stepStartMono;
+        if (opts.deleteRestartAtMs != null && !deleted && elapsed >= opts.deleteRestartAtMs) {
+            deleted = true;
+            try { fs.unlinkSync(path.join(w.dir, 'sin', 'recmgr', 'restartInfo.xml')); } catch (e) {}
+        }
+        if (stepAfterMs != null && !stepped && elapsed >= stepAfterMs) {
+            stepped = true;
+            w.now.setWall(realStartWall + uptimeAtStep + elapsed);
+            w.bootAt = realStartWall;
+        }
+    };
+    const r = await bootUp(w, bootId, [name]);
+    w.onAdvance = null;
+    return r;
+}
+
+test('cold boot where the clock is set 1 s after the boot step: parked trips keep the patch on (carplay and aapd)', async () => {
+    for (const name of ['carplay', 'aapd']) {
+        for (const kind of ['proven', 'unproven']) {
+            const w = makeWorld({ wallBase: Date.UTC(2026, 10, 29, 10, 0, 0) });
+            w.runs = true;
+            const run = async () => {
+                let realT = Date.UTC(2026, 10, 29, 10, 0, 0);
+                for (let i = 1; i <= 6; i++) {
+                    const { step, watcher } = await coldBoot(w, name, 'cold-' + i, realT, 1000);
+                    assert.strictEqual(step.action, 'armed', name + ' ' + kind + ' boot ' + i + ': armed');
+                    assert(w.state(name).arm.at >= recovery.CLOCK_FLOOR_MS, name + ' ' + kind + ' boot ' + i + ': arm.at on real clock');
+                    /* Healthy drive of 2 min, then power cut with no shutdown mark, then parked 3 h. */
+                    w.now.advance(61000);
+                    await tick(watcher);
+                    w.now.advance(61000);
+                    await tick(watcher);
+                    END.powerCut(w);
+                    realT = w.now.wall() + 3 * 3600000;
+                }
+                assert.deepStrictEqual([w.state(name).fails, w.state(name).unknown], [0, 0], name + ' ' + kind + ': all parked');
+                assert(w.logs.some((l) => new RegExp(name + ': wall clock set after 1000 ms').test(l)), name + ' ' + kind + ': wait logged');
+                assert(/no record, then off 18\d min/.test(w.state(name).log.slice(-1)[0]), name + ' ' + kind + ': parked logged');
+            };
+            if (name === 'carplay') { w.install('carplay', kind); await run(); }
+            else await withInmemAapd(w, kind, run);
+        }
+    }
+});
+
+test('cold boot where the clock never sets within the wait: falls back to counting as no record (carplay and aapd)', async () => {
+    for (const name of ['carplay', 'aapd']) {
+        for (const [kind, expectAt] of [['proven', 5], ['unproven', 3]]) {
+            const w = makeWorld({ wallBase: Date.UTC(2023, 7, 18, 7, 36, 48) });
+            w.runs = true;
+            const run = async () => {
+                let restoredAt = 0;
+                for (let i = 1; i <= 6; i++) {
+                    const { step, watcher } = await coldBoot(w, name, 'unset-' + i, Date.UTC(2026, 10, 29, 10, 0, 0) + i * 3 * 3600000, null);
+                    if (step.action === 'restored') { restoredAt = i; break; }
+                    w.now.advance(61000);
+                    await tick(watcher);
+                    END.powerCut(w);
+                }
+                assert.strictEqual(restoredAt, expectAt, name + ' ' + kind + ': turned off on boot ' + expectAt);
+                assert(w.logs.some((l) => new RegExp(name + ': wall clock still unset after ' + recovery.CLOCK_WAIT_MS + ' ms; continuing').test(l)), name + ' ' + kind + ': timeout logged');
+            };
+            if (name === 'carplay') { w.install('carplay', kind); await run(); }
+            else await withInmemAapd(w, kind, run);
+        }
+    }
+});
+
+test('bootloop resetting 15 s in before the clock is set (and after clock is set) still turns the patch off on the same boot (carplay and aapd)', async () => {
+    for (const name of ['carplay', 'aapd']) {
+        for (const [kind, expectAt] of [['proven', 5], ['unproven', 3]]) {
+            /* Resets 15 s into each start before the clock ever sets. */
+            const w = makeWorld({ wallBase: Date.UTC(2023, 7, 18, 7, 36, 48) });
+            w.runs = true;
+            const runUnset = async () => {
+                let restoredAt = 0;
+                for (let i = 1; i <= 6; i++) {
+                    const { step } = await coldBoot(w, name, 'loop-unset-' + i, Date.UTC(2026, 10, 29, 10, 0, 0) + i * 20000, null);
+                    if (step.action === 'restored') { restoredAt = i; break; }
+                    w.now.advance(5000);
+                    END.powerCut(w);
+                }
+                assert.strictEqual(restoredAt, expectAt, name + ' ' + kind + ' (unset clock): turned off on boot ' + expectAt);
+            };
+            if (name === 'carplay') { w.install('carplay', kind); await runUnset(); }
+            else await withInmemAapd(w, kind, runUnset);
+
+            /* Resets 15 min in (healthy, clock set 1 s into step), rebooting 30 s later. */
+            const x = makeWorld({ wallBase: Date.UTC(2026, 10, 29, 10, 0, 0) });
+            x.runs = true;
+            const runFast = async () => {
+                let realT = Date.UTC(2026, 10, 29, 10, 0, 0), restoredAt = 0;
+                for (let i = 1; i <= 6; i++) {
+                    const { step, watcher } = await coldBoot(x, name, 'loop-fast-' + i, realT, 1000);
+                    if (step.action === 'restored') { restoredAt = i; break; }
+                    for (let m = 0; m < 15; m++) { x.now.advance(60000); await tick(watcher); }
+                    END.powerCut(x);
+                    realT = x.now.wall() + 30000;
+                }
+                assert.strictEqual(restoredAt, expectAt, name + ' ' + kind + ' (30 s reboot loop): turned off on boot ' + expectAt);
+            };
+            if (name === 'carplay') { x.install('carplay', kind); await runFast(); }
+            else await withInmemAapd(x, kind, runFast);
+        }
+    }
+});
+
+test('restart record on a cold boot whose clock sets during the wait is counted every boot, even when recmgr deletes it during the wait (carplay and aapd)', async () => {
+    for (const name of ['carplay', 'aapd']) {
+        for (const deleteDuringWait of [false, true]) {
+            for (const [kind, expectAt] of [['proven', 3], ['unproven', 2]]) {
+                const w = makeWorld({ wallBase: Date.UTC(2026, 10, 29, 10, 0, 0) });
+                w.runs = true;
+                const run = async () => {
+                    let realT = Date.UTC(2026, 10, 29, 10, 0, 0), restoredAt = 0;
+                    for (let i = 1; i <= 4; i++) {
+                        const { step, watcher } = await coldBoot(w, name, 'rec-' + i, realT, 1000,
+                            deleteDuringWait ? { deleteRestartAtMs: 200 } : {});
+                        if (step.action === 'restored') { restoredAt = i; break; }
+                        /* Even if the service ran healthy and was parked 3 hours, a restart record still counts. */
+                        w.now.advance(61000);
+                        await tick(watcher);
+                        const info = path.join(w.dir, 'sin', 'recmgr', 'restartInfo.xml');
+                        fs.writeFileSync(info, '<restartInfo/>\n');
+                        fs.utimesSync(info, w.now.wall() / 1000, w.now.wall() / 1000);
+                        END.powerCut(w);
+                        realT = w.now.wall() + 3 * 3600000;
+                    }
+                    assert.strictEqual(restoredAt, expectAt, name + ' ' + kind + ' (deleteDuringWait=' + deleteDuringWait + '): turned off on boot ' + expectAt);
+                };
+                if (name === 'carplay') { w.install('carplay', kind); await run(); }
+                else await withInmemAapd(w, kind, run);
+            }
+        }
+    }
+});
+
+test('issue #290 replay: cold boots with clock stepping 1 s after boot step, parked stops without shutdown marks, and a 5 s quick reset keep the patch on', async () => {
+    const w = makeWorld({ wallBase: Date.UTC(2026, 10, 28, 22, 0, 0) });
+    w.runs = true;
+    w.install('carplay', 'proven');
+    let realT = Date.UTC(2026, 10, 28, 22, 0, 0);
+    /* Baseline boot (a26746a0): healthy drive, parked 1 min (short stop) */
+    let r = await coldBoot(w, 'carplay', 'a26746a0', realT, 1000);
+    assert.strictEqual(r.step.action, 'armed');
+    for (let m = 0; m < 5; m++) { w.now.advance(60000); await tick(r.watcher); }
+    END.powerCut(w);
+    realT = w.now.wall() + 60000;
+    /* Boot 1 (29bbf742): armed 1 min after a26746a0 (< KEPT_MS), healthy drive, parked overnight, no shutdown mark */
+    r = await coldBoot(w, 'carplay', '29bbf742', realT, 1000);
+    assert.strictEqual(r.step.action, 'armed');
+    for (let m = 0; m < 4; m++) { w.now.advance(60000); await tick(r.watcher); }
+    END.powerCut(w);
+    realT = w.now.wall() + 14 * 3600000;
+    /* Boot 2 (1b6797fa): cold boot, clock sets 1 s after step; 29bbf742 was KEPT_MS-blocked (1 unknown),
+     * then healthy 9 min drive, parked 5 min, no shutdown mark */
+    r = await coldBoot(w, 'carplay', '1b6797fa', realT, 1000);
+    assert.strictEqual(r.step.action, 'armed');
+    assert.deepStrictEqual([w.state('carplay').fails, w.state('carplay').unknown], [1, 0], 'a26746a0 (1 min off) + 29bbf742 (KEPT_MS-blocked): 1 fail');
+    for (let m = 0; m < 9; m++) { w.now.advance(60000); await tick(r.watcher); }
+    END.powerCut(w);
+    realT = w.now.wall() + 5 * 60000;
+    /* Boot 3 (56bb2669): cold boot, clock sets 1 s after step -> 1b6797fa recognised as parked (5 min off, clears fails),
+     * then unit resets 5 s in before carplay starts */
+    r = await coldBoot(w, 'carplay', '56bb2669', realT, 1000);
+    assert.strictEqual(r.step.action, 'armed');
+    assert.deepStrictEqual([w.state('carplay').fails, w.state('carplay').unknown], [0, 0], '1b6797fa recognised as parked (5 min off)');
+    END.powerCut(w);
+    realT = w.now.wall() + 2000;
+    /* Boot 4 (defff35c): starts 2 s later; 56bb2669 had no record -> unknown=1, fails=0; runs healthy and parks 1 h */
+    r = await coldBoot(w, 'carplay', 'defff35c', realT, 1000);
+    assert.strictEqual(r.step.action, 'armed');
+    assert.deepStrictEqual([w.state('carplay').fails, w.state('carplay').unknown], [0, 1], 'brief 5 s boot counts only as 1 unknown');
+    for (let m = 0; m < 5; m++) { w.now.advance(60000); await tick(r.watcher); }
+    END.powerCut(w);
+    realT = w.now.wall() + 60 * 60000;
+    /* Boot 5 (d906e0e6): defff35c started 2 s after 56bb2669 (< KEPT_MS), so its park counts as the second
+     * unknown in a row -> fails=1, unknown=0 (below proven threshold 2; patch stays on). */
+    r = await coldBoot(w, 'carplay', 'd906e0e6', realT, 1000);
+    assert.strictEqual(r.step.action, 'armed');
+    assert.deepStrictEqual([w.state('carplay').fails, w.state('carplay').unknown], [1, 0], 'patch stays on at fails=1 after 5 s reset + KEPT_MS-blocked boot');
+    for (let m = 0; m < 5; m++) { w.now.advance(60000); await tick(r.watcher); }
+    END.powerCut(w);
+    realT = w.now.wall() + 60 * 60000;
+    /* Boot 6 (8fb2f97b): d906e0e6 was armed 1 h after defff35c (>= KEPT_MS) and parked 1 h -> clears back to 0. */
+    r = await coldBoot(w, 'carplay', '8fb2f97b', realT, 1000);
+    assert.strictEqual(r.step.action, 'armed');
+    assert.deepStrictEqual([w.state('carplay').fails, w.state('carplay').unknown], [0, 0], 'next parked drive clears fails back to 0; patch stays on');
+});
+
+test('an unpatched or refused boot step does not wait for the wall clock', async () => {
+    for (const kind of ['none', 'original']) {
+        const w = makeWorld({ wallBase: Date.UTC(2023, 7, 18, 7, 36, 48) });
+        w.install('carplay', kind);
+        const t0 = w.now();
+        const step = await startBoot(w.recovery('carplay', 'idle-' + kind, { bootStep: true }));
+        assert.strictEqual(step.action, 'idle', kind);
+        assert.strictEqual(w.now() - t0, 0, kind + ': zero clock wait');
+        assert(!w.logs.some((l) => /wall clock/.test(l)), kind + ': no clock wait log');
+    }
+    const r = makeWorld({ wallBase: Date.UTC(2023, 7, 18, 7, 36, 48) });
+    r.install('carplay', 'proven');
+    headUnit.set(headUnit.NONE);
+    try {
+        const t0 = r.now();
+        const step = await startBoot(r.recovery('carplay', 'refused', { bootStep: true }));
+        assert.strictEqual(step.action, 'restored', 'refused head unit restored immediately');
+        assert.strictEqual(r.now() - t0, 0, 'refused head unit: zero clock wait');
+    } finally { headUnit.set(headUnit.HIGH); }
 });
 
 test('the watcher records when it last saw the patched service healthy, every minute, and reads the state only then; a run not of the patch is not seen, the next run of it is', async () => {
@@ -2259,7 +2519,7 @@ test('a boot step out of time puts / back read-only and releases the lock before
     cp.execFileSync(path.join(w.dir, 'mount'), ['first']);
     const t0 = Date.now();
     const r = runBootStep(w, 'carplay', 'B', { WOC_RECOVERY_STEP_MS: '400', WOC_MOUNT: path.join(w.dir, 'mount'), WOC_PROC_MOUNTS: mounts, WOC_REMOUNT_LOCK: lockFile });
-    const bound = 400 + 400 * 3 + 500 + 200 + 400 + 500;
+    const bound = 400 + 400 + 400 * 3 + 500 + 200 + 400 + 500;
     assert(/out of time/.test(r.stdout), r.stdout + r.stderr);
     assert(Date.now() - t0 < bound + 3000, 'exited by its bound: ' + (Date.now() - t0));
     assert(/\bro\b/.test(fs.readFileSync(mounts, 'utf8')), '/ read-only again');

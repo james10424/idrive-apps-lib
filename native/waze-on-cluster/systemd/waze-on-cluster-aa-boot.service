@@ -19,7 +19,7 @@ Before=aapd.service
 Type=oneshot
 RemainAfterExit=yes
 ExecStart=-/usr/bin/node /var/opt/waze-on-cluster/current/recovery.js boot aapd
-# The step exits by 56 s whatever hangs (recovery.js BOOT_EXIT_MS), inside
+# The step exits by 66 s whatever hangs (recovery.js BOOT_EXIT_MS), inside
 # the start timeout. A stop mid-restore lets it finish, inside the stop
 # timeout, so / is not left writable; KillMode=mixed signals only the step,
 # not its mount children.

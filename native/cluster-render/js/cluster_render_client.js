@@ -207,6 +207,7 @@ class ClusterRender extends EventEmitter {
         this.hostLayers = false;
         this.hostHide = false;
         this.layerHosts = new Map();   /* hosts from this app's layers: hosted target -> { into, msg } */
+        this.cutouts = new Map();   /* this app's cut-outs: target and id -> message */
     }
 
     connect() {
@@ -341,10 +342,12 @@ class ClusterRender extends EventEmitter {
             this.sceneAnim = ev.scene_anim === 1;   /* takes --play and --skip edit lines */
             this.texts = ev.text === 1;   /* takes fonts and text layers (font(), text()) */
             this.overOrder = ev.over_order === 1;   /* takes a scene's over_order */
+            this.cuts = ev.cutout === 1;   /* takes cut-outs (cutout()) */
             this.ready = true;
             this.backoff = 0;
             /* after the layers, which went at connect */
             if (this.hostLayers) this.layerHosts.forEach((h) => this._send(h.msg));
+            if (this.cuts) this.cutouts.forEach((m) => this._send(m));
             if (this.canvases || this.texts) this._replay(true);
             this._pump();
             this.emit('ready');
@@ -732,6 +735,23 @@ class ClusterRender extends EventEmitter {
         const h = this.layerHosts.get(target);
         this.layerHosts.delete(target);
         if (this.ready && this.hostLayers) this._send({ op: 'unhost', into: h ? h.into : '', target: target });
+    }
+
+    /* A window through every layer on target, every app's (PROTOCOL.md
+     * "Cut-outs"): r {x, y, w, h} in target pixels, or null to close it; id
+     * (0-255, default 0) is which of this app's cut-outs there. Kept, and
+     * sent to a service whose hello has cutout 1, now or once one is
+     * connected. */
+    cutout(target, r, id) {
+        id = id || 0;
+        const m = { op: 'cutout', target: target, id: id };
+        if (r && r.w > 0 && r.h > 0) {
+            Object.assign(m, { x: r.x, y: r.y, w: r.w, h: r.h });
+            this.cutouts.set(target + ' ' + id, m);
+        } else {
+            this.cutouts.delete(target + ' ' + id);
+        }
+        if (this.ready && this.cuts) this._send(m);
     }
 
     _hostMsg(m, opts) {

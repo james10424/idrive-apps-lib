@@ -64,6 +64,7 @@ public:
                                     std::string *err) override;
     /* The sequence's object type and one system's were learned. */
     bool sequences() override;
+    bool cutouts() override { return true; }
     /* Added to this side's clock where a sequence of a real-time animation
      * system starts (scene_realtime_offset_ms): for a renderer whose clock
      * is not this one's. */

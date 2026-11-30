@@ -30,16 +30,24 @@ ramses::ETextureAddressMode wrap19(Wrap w)
                                : ramses::ETextureAddressMode_Clamp;
 }
 
-/* The cut-out's stencil value (graph.h Graph::cutout): one a display's own
+/* The cut-outs' stencil value (graph.h Graph::cutout): one a display's own
  * content is unlikely to leave in the buffer. */
 const uint32_t kCutoutRef = 0xc5;
 
-/* A quad's or a part's stencil: skip the cut-out's pixels while there is
- * one, no test otherwise. A quad also tests depth while there is one: the
- * cut-out's quad is nearer than every quad (kCutZ, quads at -1) and writes
- * its depth, so a quad fails there. Both, as the iDrive 7 KOMBI cut nothing
- * by the stencil alone (November 2026). A part keeps its own depth (its view's
- * pass clears it). */
+/* The cut-outs' quads' depth: nearer the 2D camera (looking down -z from 0,
+ * near 0.1) than the quads at -1, and than a quad an animation moves less
+ * than halfway out of that plane. */
+const float kCutZ = -0.5f;
+/* The depth the passes after the first start at while there are cut-outs:
+ * the far plane's (10), just inside it. */
+const float kResetZ = -9.999f;
+
+/* A quad's or a part's tests while there are cut-outs: skip their pixels by
+ * the stencil, and a quad by depth too (farther than kCutZ, which the
+ * cut-outs' quads write). Both, as the iDrive 7 KOMBI cut nothing by the
+ * stencil alone (November 2026). A part keeps its own depth test. Off: no
+ * test, which is a target's quad's and part's own (on the target the
+ * stencil fields are refused and a quad tests no depth). */
 bool cut(ramses::Appearance &app, bool on, bool quad)
 {
     return ok(app.setStencilFunction(on ? ramses::EStencilFunc_NotEqual : ramses::EStencilFunc_Disabled, kCutoutRef,
@@ -48,11 +56,6 @@ bool cut(ramses::Appearance &app, bool on, bool quad)
                                       ramses::EStencilOperation_Keep)) &&
            (!quad || ok(app.setDepthFunction(on ? ramses::EDepthFunc_LessEqual : ramses::EDepthFunc_Disabled)));
 }
-
-/* The cut-out quad's depth: nearer the 2D camera (looking down -z from 0,
- * near 0.1) than the quads at -1. */
-const float kCutZ = -0.5f;
-
 
 ramses::ETextureSamplingMethod sampling19(Sampling s)
 {
@@ -537,7 +540,7 @@ public:
             return 0;
         }
         apply_look(*app, quad_look());
-        if (cut_on_ && !canvas)   /* the cut-out is the target's: not in canvases */
+        if (cut_on_ && !canvas)   /* cut-outs are the target's: not in canvases */
             cut(*app, true, true);
         mesh->setAppearance(*app);
         mesh->setGeometryBinding(*geo);
@@ -602,8 +605,7 @@ public:
         PartLook flat = look;
         flat.depth = false;
         flat.cull = Cull::None;
-        /* the cut-out's stencil and depth tests over the style's while there
-         * is one (cutout()) */
+        /* the cut-outs' tests over the style's while there are any */
         return apply_look(*q->second.app, flat) && (!cut_on_ || q->second.surface || cut(*q->second.app, true, true));
     }
 
@@ -870,7 +872,7 @@ public:
             if (app) scene_->destroy(*app);
             return 0;
         }
-        if (cut_on_ && !v->second.surface)   /* the cut-out is the target's: not in canvases */
+        if (cut_on_ && !v->second.surface)   /* cut-outs are the target's: not in canvases */
             cut(*app, true, false);
         Part p;
         p.view = view;
@@ -1367,33 +1369,41 @@ public:
         return ok(it->second.copy_pass->retriggerRenderOnce()) && good;
     }
 
-    bool cutout(int effect, const Rect *r) override
+    bool cutout(int effect, const std::vector<Rect> &rects) override
     {
-        const bool on = r && r->w && r->h;
-        if (on && !cut_mesh_ && !make_cut(effect))
+        if (!rects.empty() && !cut_group_ && !make_cut_group(effect))
             return false;
-        if (on) {
-            const bool placed = ok(cut_placed_->setTranslation((float)r->x, (float)main_.h - (float)r->y, 0.0f)) &&
-                                ok(cut_mesh_->setTranslation(0.0f, -(float)r->h, kCutZ)) &&
-                                ok(cut_mesh_->setScaling((float)r->w, (float)r->h, 1.0f));
-            if (!placed)
+        while (cut_meshes_.size() < rects.size())
+            if (!add_cut(effect))
                 return false;
+        /* Each rect's quad, turned over as lay_out() turns a quad's; the
+         * rest hidden. */
+        bool good = true;
+        for (size_t i = 0; i < cut_meshes_.size(); i++) {
+            ramses::MeshNode &m = *cut_meshes_[i];
+            if (i >= rects.size()) {
+                good = ok(m.setVisibility(false)) && good;
+                continue;
+            }
+            const Rect &r = rects[i];
+            good = ok(m.setTranslation((float)r.x, (float)main_.h - (float)r.y - (float)r.h, kCutZ)) &&
+                   ok(m.setScaling((float)r.w, (float)r.h, 1.0f)) && ok(m.setVisibility(true)) && good;
         }
-        if (cut_mesh_ && !ok(cut_mesh_->setVisibility(on)))
-            return false;
+        const bool on = !rects.empty();
+        if (reset_mesh_)
+            good = ok(reset_mesh_->setVisibility(on)) && good;
         if (on != cut_on_) {
             cut_on_ = on;
-            bool good = true;
             for (auto &kv : quads_)
                 if (!kv.second.surface)   /* the target's quads, not a canvas's */
                     good = cut(*kv.second.app, on, true) && good;
             for (auto &kv : parts_)
-                if (!views_[kv.second.view].surface)
+                if (kv.second.app && !views_[kv.second.view].surface)
                     good = cut(*kv.second.app, on, false) && good;
-            if (!good)
-                log_warn("ramses: a layer's stencil was refused (cut-out %s)", on ? "on" : "off");
         }
-        return true;
+        if (!good)
+            log_warn("ramses: a cut-out was refused (%zu cut-outs)", rects.size());
+        return good;
     }
 
     bool flush(uint64_t tag) override
@@ -2016,45 +2026,98 @@ private:
         });
     }
 
-    /* The cut-out's quad (cutout()): first in the first pass, writing no
-     * colour, only kCutoutRef to the stencil and its depth (kCutZ) wherever
-     * it covers. */
-    bool make_cut(int effect)
+    /* The cut-outs' quads (cutout()), in a group first in every 2D pass of
+     * the target: a mesh layer's pass may clear depth, so each pass after it
+     * marks the rects again. Before them, in every pass but the first, a
+     * quad of effect over the target sets the depth to the far plane's, so
+     * a mesh layer's depth hides no quad above it (the first pass leaves
+     * what the display drew before the scene as it is). */
+    bool make_cut_group(int effect)
+    {
+        cut_group_ = scene_->createRenderGroup("cluster-render cut-outs");
+        reset_group_ = scene_->createRenderGroup("cluster-render cut-outs' depth");
+        reset_mesh_ = cut_group_ && reset_group_ ? make_cut_quad(effect, false) : nullptr;
+        bool good = reset_mesh_ && ok(reset_group_->addMeshNode(*reset_mesh_, 0)) &&
+                    ok(reset_mesh_->setTranslation(0.0f, 0.0f, kResetZ)) &&
+                    ok(reset_mesh_->setScaling((float)main_.w, (float)main_.h, 1.0f));
+        for (size_t i = 0; good && i < main_.segments.size(); i++)
+            good = cut_passes(*main_.segments[i].pass, i);
+        if (!good) {
+            for (size_t i = 0; i < main_.segments.size(); i++) {
+                if (cut_group_) main_.segments[i].pass->removeRenderGroup(*cut_group_);
+                if (i && reset_group_) main_.segments[i].pass->removeRenderGroup(*reset_group_);
+            }
+            if (reset_mesh_) drop_cut_quad(reset_mesh_);
+            if (reset_group_) scene_->destroy(*reset_group_);
+            if (cut_group_) scene_->destroy(*cut_group_);
+            cut_group_ = reset_group_ = nullptr;
+            reset_mesh_ = nullptr;
+            log_warn("ramses: the cut-outs' render groups were refused");
+        }
+        return good;
+    }
+
+    /* The target's 2D pass, segment i of it, drawing the cut-outs first. */
+    bool cut_passes(ramses::RenderPass &pass, size_t i)
+    {
+        return (!i || ok(pass.addRenderGroup(*reset_group_, INT32_MIN))) &&
+               ok(pass.addRenderGroup(*cut_group_, INT32_MIN + 1));
+    }
+
+    /* One more cut-out quad of effect, hidden. */
+    bool add_cut(int effect)
+    {
+        ramses::MeshNode *mesh = make_cut_quad(effect, true);
+        if (!mesh || !ok(cut_group_->addMeshNode(*mesh, (int32_t)cut_meshes_.size()))) {
+            if (mesh) drop_cut_quad(mesh);
+            log_warn("ramses: a cut-out's quad was refused");
+            return false;
+        }
+        cut_meshes_.push_back(mesh);
+        return true;
+    }
+
+    /* A unit quad of effect, hidden, writing no colour, only its depth
+     * wherever it covers and, with mark, kCutoutRef to the stencil. Its
+     * appearance and binding go with the scene. */
+    ramses::MeshNode *make_cut_quad(int effect, bool mark)
     {
         auto fx = effects_.find(effect);
         if (fx == effects_.end())
-            return false;
+            return nullptr;
         ramses::Appearance *app = scene_->createAppearance(*fx->second);
         ramses::GeometryBinding *geo = scene_->createGeometryBinding(*fx->second);
         ramses::MeshNode *mesh = scene_->createMeshNode();
-        ramses::GroupNode *placed = scene_->createGroupNode();
         ramses::AttributeInput ain;
         const bool good =
-            app && geo && mesh && placed && ok(fx->second->findAttributeInput("a_position", ain)) &&
-            ok(geo->setInputBuffer(ain, pos_)) && ok(geo->setIndices(idx_)) && ok(mesh->setParent(*placed)) &&
+            app && geo && mesh && ok(fx->second->findAttributeInput("a_position", ain)) &&
+            ok(geo->setInputBuffer(ain, pos_)) && ok(geo->setIndices(idx_)) &&
             ok(app->setColorWriteMask(false, false, false, false)) &&
             ok(app->setBlendingOperations(ramses::EBlendOperation_Disabled, ramses::EBlendOperation_Disabled)) &&
             ok(app->setDepthFunction(ramses::EDepthFunc_Always)) && ok(app->setDepthWrite(true)) &&
             ok(app->setCullingMode(ramses::ECullMode_Disabled)) &&
-            ok(app->setStencilFunction(ramses::EStencilFunc_Always, kCutoutRef, 0xff)) &&
-            ok(app->setStencilOperation(ramses::EStencilOperation_Replace, ramses::EStencilOperation_Replace,
-                                        ramses::EStencilOperation_Replace)) &&
-            ok(mesh->setAppearance(*app)) && ok(mesh->setGeometryBinding(*geo)) && ok(mesh->setVisibility(false)) &&
-            ok(main_.segments[0].group->addMeshNode(*mesh, INT32_MIN));
-        if (!good) {
-            if (mesh) {
-                main_.segments[0].group->removeMeshNode(*mesh);
-                scene_->destroy(*mesh);
-            }
-            if (placed) scene_->destroy(*placed);
-            if (geo) scene_->destroy(*geo);
-            if (app) scene_->destroy(*app);
-            log_warn("ramses: the cut-out's stencil quad was refused");
-            return false;
-        }
-        cut_mesh_ = mesh;
-        cut_placed_ = placed;
-        return true;
+            (!mark || (ok(app->setStencilFunction(ramses::EStencilFunc_Always, kCutoutRef, 0xff)) &&
+                       ok(app->setStencilOperation(ramses::EStencilOperation_Replace,
+                                                   ramses::EStencilOperation_Replace,
+                                                   ramses::EStencilOperation_Replace)))) &&
+            ok(mesh->setAppearance(*app)) && ok(mesh->setGeometryBinding(*geo)) && ok(mesh->setVisibility(false));
+        if (good)
+            return mesh;
+        if (mesh) scene_->destroy(*mesh);
+        if (geo) scene_->destroy(*geo);
+        if (app) scene_->destroy(*app);
+        return nullptr;
+    }
+
+    /* A make_cut_quad() quad that was refused, with its appearance and
+     * binding. */
+    void drop_cut_quad(ramses::MeshNode *mesh)
+    {
+        ramses::Appearance *app = mesh->getAppearance();
+        ramses::GeometryBinding *geo = mesh->getGeometryBinding();
+        scene_->destroy(*mesh);
+        if (geo) scene_->destroy(*geo);
+        if (app) scene_->destroy(*app);
     }
 
     /* Puts every quad and view in its pass, in draw order (plan_passes). */
@@ -2113,7 +2176,8 @@ private:
             s.pass = scene_->createRenderPass();
             s.group = scene_->createRenderGroup();
             if (!s.pass || !s.group || !ok(s.pass->setCamera(*sf.cam2d)) || !ok(s.pass->addRenderGroup(*s.group)) ||
-                !ok(s.pass->setClearFlags(ramses::EClearFlags_None)) || !in_canvas(s.pass, canvas)) {
+                !ok(s.pass->setClearFlags(ramses::EClearFlags_None)) || !in_canvas(s.pass, canvas) ||
+                (!canvas && cut_group_ && !cut_passes(*s.pass, sf.segments.size()))) {
                 log_error("ramses: render pass refused");
                 if (s.pass) scene_->destroy(*s.pass);
                 if (s.group) scene_->destroy(*s.group);
@@ -2206,10 +2270,11 @@ private:
     uint32_t glyph_idx_cap_ = 0;
     std::vector<float> glyph_pos_scratch_, glyph_uv_scratch_;
     int next_ = 1;
-    /* The cut-out (cutout()): its quad, made at the first, and whether it
-     * is on (every quad and part then skips its pixels). */
-    ramses::MeshNode *cut_mesh_ = nullptr;
-    ramses::GroupNode *cut_placed_ = nullptr;
+    /* The cut-outs (cutout()): their group and quads, made at the first,
+     * and whether there are any (every quad and part then skips them). */
+    ramses::RenderGroup *cut_group_ = nullptr, *reset_group_ = nullptr;
+    std::vector<ramses::MeshNode *> cut_meshes_;
+    ramses::MeshNode *reset_mesh_ = nullptr;   /* the far depth, over the target */
     bool cut_on_ = false;
 };
 

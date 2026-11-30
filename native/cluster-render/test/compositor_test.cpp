@@ -1214,37 +1214,80 @@ static void effects()
     ok("a uniform the shader lacks is dropped, not retried", g->flushes <= f0 + 1);
 }
 
-/* A target's cut-out: kept until its scene exists, reaching the graph and
- * its next flush; only its owner (or the owner's leaving) clears it; another
- * client's replaces it. */
+/* A target's cut-outs: each client's, by id, all of them cut; kept until
+ * the target's scene exists and across its scenes; a client's go with it. */
+static bool cuts_are(FakeGraph *g, std::vector<Rect> want)
+{
+    std::vector<Rect> have = g ? g->shown.cuts : std::vector<Rect>();
+    auto less = [](const Rect &a, const Rect &b) {
+        return std::make_tuple(a.x, a.y, a.w, a.h) < std::make_tuple(b.x, b.y, b.w, b.h);
+    };
+    std::sort(have.begin(), have.end(), less);
+    std::sort(want.begin(), want.end(), less);
+    return have == want;
+}
+
 static void cutouts()
 {
     Rig r;
     std::string err;
-    const Rect pop = R(760, 590, 530, 130);
-    ok("a cut-out before the target's scene is kept", r.comp->cutout(1, r.panel, &pop, &err));
+    const Rect pop = R(760, 590, 530, 130), lamps = R(0, 0, 1920, 40), other = R(0, 300, 100, 50);
+    ok("a cut-out before the target's scene is kept", r.comp->cutout(1, r.panel, 0, &pop, &err));
     r.comp->add_effect(1, r.panel, params(Klass::Overlay, R(0, 0, 8, 8)), "", kFill, 0, r.now, &err);
     r.step(10);
     FakeGraph *g = r.g("panel");
-    ok("and given to its scene when made", g && g->shown.cut_on && g->shown.cut == pop && g->shown.cut_fx != 0);
-    ok("another client's off leaves it", r.comp->cutout(2, r.panel, nullptr, &err) && (r.step(10), g->shown.cut_on));
+    ok("and given to its scene when made", cuts_are(g, {pop}) && g->shown.cut_fx != 0);
+    ok("a second of the same client, by another id", r.comp->cutout(1, r.panel, 1, &lamps, &err));
+    ok("another client's", r.comp->cutout(2, r.panel, 0, &other, &err));
+    r.step(10);
+    ok("all three cut", cuts_are(g, {pop, lamps, other}));
     const uint64_t f0 = g->flushes;
-    ok("its owner's off clears it, with a flush",
-       r.comp->cutout(1, r.panel, nullptr, &err) && (r.step(10), !g->shown.cut_on) && g->flushes > f0);
-    const Rect other = R(0, 0, 100, 50);
-    r.comp->cutout(1, r.panel, &pop, &err);
-    r.comp->cutout(2, r.panel, &other, &err);
+    ok("another client's off leaves the first's", r.comp->cutout(2, r.panel, 1, nullptr, &err));
+    ok("an id's off clears only it, with a flush",
+       r.comp->cutout(1, r.panel, 1, nullptr, &err) && (r.step(10), cuts_are(g, {pop, other})) && g->flushes > f0);
+    const Rect moved = R(700, 560, 600, 160);
+    r.comp->cutout(1, r.panel, 0, &moved, &err);
     r.step(10);
-    ok("the last set wins", g->shown.cut_on && g->shown.cut == other);
-    r.comp->remove_owner(1);
-    r.step(10);
-    ok("the first owner's leaving doesn't clear the second's", g->shown.cut_on);
+    ok("the same id again moves it", cuts_are(g, {moved, other}));
     r.comp->remove_owner(2);
     r.step(10);
-    ok("its owner's leaving clears it", !g->shown.cut_on);
+    ok("a client's leaving clears its own", cuts_are(g, {moved}));
+    for (uint32_t id = 1; id < Compositor::kMaxCutouts; id++)
+        r.comp->cutout(3, r.panel, id, &other, &err);
+    ok("a cut-out past the most a target takes is refused", !r.comp->cutout(3, r.panel, 0, &other, &err));
+    ok("one moved at the most is not", r.comp->cutout(3, r.panel, 1, &pop, &err));
+    r.comp->remove_owner(3);
     g->refuse_cutout = true;
-    ok("a display that can't cut says so", !r.comp->cutout(3, r.panel, &pop, &err) && !err.empty());
-    ok("an unknown target is refused", !r.comp->cutout(3, 99, &pop, &err));
+    ok("a cut-out the scene refuses is refused", !r.comp->cutout(4, r.panel, 0, &pop, &err) && !err.empty());
+    g->refuse_cutout = false;
+    r.step(10);
+    ok("  and not kept", cuts_are(g, {moved}));
+    ok("an unknown target is refused", !r.comp->cutout(4, 99, 0, &pop, &err));
+    r.comp->remove_owner(1);
+    r.step(10);
+    ok("the last client's leaving clears them", cuts_are(g, {}));
+
+    Rig r8;
+    r8.gpu.no_cutouts = true;
+    ok("a display that can't cut layers says so",
+       !r8.comp->cutout(1, r8.panel, 0, &pop, &err) && err == "this display can't cut layers");
+}
+
+/* Cut-outs are kept across the target's scenes. */
+static void cutouts_republished()
+{
+    Rig r;
+    std::string err;
+    const Rect pop = R(760, 590, 530, 130);
+    r.comp->add_effect(1, r.panel, params(Klass::Overlay, R(0, 0, 8, 8)), "", kFill, 0, r.now, &err);
+    r.comp->cutout(1, r.panel, 0, &pop, &err);
+    r.step(10);
+    r.slots.on_lost(0x01000400, "fetch removed", r.now);
+    r.step(10);
+    hud_borrows_scene(r);
+    ok("cut-outs: the panel's scene down", !r.g("panel"));
+    r.run(2100);
+    ok("cut-outs: its next scene cuts them", cuts_are(r.g("panel"), {pop}));
 }
 
 static void limits()
@@ -4012,6 +4055,7 @@ int main()
     republish_keeps_content();
     effects();
     cutouts();
+    cutouts_republished();
     limits();
     layer_limits();
     many_layers_within_budget();

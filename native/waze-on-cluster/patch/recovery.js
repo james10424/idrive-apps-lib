@@ -331,10 +331,14 @@ var RESTORE_BOUND_MS = STEP_MS * (1 + RO_TRIES) + 500 * (RO_TRIES - 1) + IO_MS;
 /* The two boot steps run side by side and share the remount lock: a boot
  * step waits this long for the other's restore. */
 var BOOT_LOCK_WAIT_MS = STEP_MS;
+/* How long a boot step waits for the head unit's wall clock to pass
+ * CLOCK_FLOOR_MS before deciding, polled every CLOCK_POLL_MS. */
+var CLOCK_WAIT_MS = STEP_MS;
+var CLOCK_POLL_MS = 200;
 /* A boot step gives up at BOOT_BOUND_MS whatever hangs, then takes up to
  * STEP_MS more to put / back read-only: it exits by BOOT_EXIT_MS, which the
  * boot units' timeouts cover. */
-var BOOT_BOUND_MS = BOOT_LOCK_WAIT_MS + RESTORE_BOUND_MS;
+var BOOT_BOUND_MS = CLOCK_WAIT_MS + BOOT_LOCK_WAIT_MS + RESTORE_BOUND_MS;
 var BOOT_EXIT_MS = BOOT_BOUND_MS + STEP_MS + 500;
 /* A plan still to make, at the boot step: the coding waited for, the plan's
  * own bound (both well inside BOOT_BOUND_MS). */
@@ -391,13 +395,25 @@ function markOf(t, id) {
     return m && m[1] === id ? { state: m[2], crash: !!m[3], ran: !!m[4], up: m[5] === undefined ? null : parseInt(m[5], 10), text: text.trim().slice(0, 160) } : null;
 }
 
+/* Modification times (ms) of t's restartInfo files currently on disk. */
+function readRestartMtimes(t) {
+    var out = [];
+    t.restartInfo.forEach(function (f) {
+        try { out.push(fs.statSync(f).mtime.getTime()); } catch (e) {}
+    });
+    return out;
+}
+
 /* A restart record of recmgr or crashhandler written in the armed boot: at
  * or after the arm, before this boot started (/proc/stat's btime), and not
- * ahead of the clock, each within FS_CLOCK_MS. */
-function restartRecorded(t, arm, now, started) {
-    return !!arm.at && t.restartInfo.some(function (f) {
-        var at;
-        try { at = fs.statSync(f).mtime.getTime(); } catch (e) { return false; }
+ * ahead of the clock, each within FS_CLOCK_MS. seenMtimes holds mtimes
+ * snapshotted at the start of the boot step, before any clock wait during
+ * which recmgr or crashhandler may start and delete its file. */
+function restartRecorded(t, arm, now, started, seenMtimes) {
+    if (!arm.at) return false;
+    var times = readRestartMtimes(t);
+    if (seenMtimes && seenMtimes.length) times = times.concat(seenMtimes);
+    return times.some(function (at) {
         return at >= arm.at - FS_CLOCK_MS && at <= now + FS_CLOCK_MS && (started === null || at <= started + FS_CLOCK_MS);
     });
 }
@@ -431,9 +447,9 @@ function otherCrashed(t, boot) {
  * recmgr's crash table (its newest key, crashKey(), read only then) no
  * newer than at the arm. A key that cannot be read, now or at the arm,
  * tells nothing (untold): not parked. */
-function endOf(t, arm, now, started, crashKey) {
+function endOf(t, arm, now, started, crashKey, seenMtimes) {
     var m = markOf(t, arm.boot), long = !!m && m.up !== null && m.up * 1000 >= HEALTHY_MS;
-    var asked = readText(t.restart).trim() === arm.boot, crash = m ? m.crash : restartRecorded(t, arm, now, started);
+    var asked = readText(t.restart).trim() === arm.boot, crash = m ? m.crash : restartRecorded(t, arm, now, started, seenMtimes);
     var off = m || crash ? null : offOf(arm, now, started), key = null, failure = false, untold = false;
     if (off !== null && off >= OFF_MS) {
         key = typeof arm.crashKey === 'number' ? crashKey() : null;
@@ -837,6 +853,8 @@ function Recovery(opts) {
     this._bootTime = opts.bootTime || boot.bootTime;
     this._crashKey = opts.crashKey || recmgrCrashKey;
     this._log = opts.log || log;
+    this._after = opts.after || function (ms, fn) { return setTimeout(fn, ms); };
+    this._restartMtimes = null;
 
     this.restoring = false;
     this._restored = [];        /* callbacks waiting for the restore to end */
@@ -987,6 +1005,41 @@ Recovery.prototype._save = function (st, quiet) {
 Recovery.prototype._armed = function (st) { return !!st.arm && st.arm.boot === this.bootId; };
 Recovery.prototype._thisBoot = function (rec) { return !!rec && rec.boot === this.bootId; };
 
+/* Whether the boot step has a patch to arm (or put back and plan). An
+ * unpatched unit adds no clock wait. */
+Recovery.prototype._needsClock = function () {
+    if (headUnit.refused()) return false;
+    var t = this.target;
+    if (t.inmem) inmem.adopt(t.name);
+    var k = patchKind(t);
+    if (k !== 'none' && k !== 'original') return true;
+    var prior = t.inmem ? inmem.readRecord(t.name) : null;
+    return k === 'original' && !!prior && prior.enabled === true && prior.needsPlan === true;
+};
+
+/* Wait up to CLOCK_WAIT_MS for the wall clock to pass CLOCK_FLOOR_MS:
+ * on a cold boot timemanager sets the clock in parallel with the boot step,
+ * often a second or two after the step starts. */
+Recovery.prototype._waitClock = function (cb) {
+    var self = this;
+    if (!this._bootStep || this._wall() >= CLOCK_FLOOR_MS || !this._needsClock()) { cb(); return; }
+    var t0 = this._now(), deadline = t0 + CLOCK_WAIT_MS;
+    (function poll() {
+        if (self._wall() >= CLOCK_FLOOR_MS) {
+            self._log(self.target.name + ': wall clock set after ' + Math.round(self._now() - t0) + ' ms');
+            cb();
+            return;
+        }
+        var left = deadline - self._now();
+        if (left <= 0) {
+            self._log(self.target.name + ': wall clock still unset after ' + Math.round(self._now() - t0) + ' ms; continuing');
+            cb();
+            return;
+        }
+        self._after(Math.min(CLOCK_POLL_MS, left), poll);
+    })();
+};
+
 /* The boot-time decision. First an original that lacks the access its
  * service's user needs gets its mode and owner back (repairModes). Then, on
  * a head unit that refuses our parts (head_unit.js), restore a patch of
@@ -1000,6 +1053,10 @@ Recovery.prototype._thisBoot = function (rec) { return !!rec && rec.boot === thi
 Recovery.prototype.startBoot = function (cb) {
     cb = cb || function () {};
     var self = this;
+    /* Snapshot restart records before waiting: recmgr and crashhandler
+     * delete their restartInfo.xml when they start, in parallel with this
+     * step. */
+    this._restartMtimes = this._bootStep ? readRestartMtimes(this.target) : null;
     /* First, whatever the count or the patch: an original that lacks the
      * access its service's user needs gets its mode and owner back. A stop
      * meanwhile waits for it, as for a restore (whenRestored), and nothing
@@ -1010,7 +1067,9 @@ Recovery.prototype.startBoot = function (cb) {
         if (err) self._log(self.target.name + ': setting its original\'s mode and owner failed: ' + err.message);
         var stops = self._restored.splice(0);
         if (stops.length) { stops.forEach(function (f) { f(); }); cb({ action: 'stopped', repaired: n || undefined }); return; }
-        self._decide(function (r) { if (n) r.repaired = n; cb(r); });
+        self._waitClock(function () {
+            self._decide(function (r) { if (n) r.repaired = n; cb(r); });
+        });
     });
 };
 
@@ -1029,7 +1088,9 @@ Recovery.prototype._decide = function (cb) {
     }
     if (st.arm && !this._armed(st)) {
         var was = st.fails, wasUnknown = st.unknown;
-        var end = endOf(t, st.arm, this._wall(), this._bootTime(), this._crashKey), r = tally(st, st.arm, end);
+        var seenMtimes = this._restartMtimes;
+        this._restartMtimes = null;
+        var end = endOf(t, st.arm, this._wall(), this._bootTime(), this._crashKey, seenMtimes), r = tally(st, st.arm, end);
         note(st, this.bootId, t.name + ': ' + endText(st.arm, end) + ': failed ' + was + ' -> ' + r.fails + ', no record ' + wasUnknown + ' -> ' + r.unknown + ' (' + r.why + ')');
         st.fails = r.fails;
         st.unknown = r.unknown;
@@ -1475,7 +1536,8 @@ Recovery.prototype.onShutdown = function (cb) {
 
 module.exports = {
     Recovery: Recovery, tally: tally, parseShow: parseShow, probeTargets: probeTargets, targets: targets, TARGETS: TARGETS, THRESHOLD: THRESHOLD,
-    RESTORE_BOUND_MS: RESTORE_BOUND_MS, BOOT_BOUND_MS: BOOT_BOUND_MS, BOOT_EXIT_MS: BOOT_EXIT_MS, restoreTarget: restoreTarget, repairModes: repairModes,
+    RESTORE_BOUND_MS: RESTORE_BOUND_MS, BOOT_BOUND_MS: BOOT_BOUND_MS, BOOT_EXIT_MS: BOOT_EXIT_MS, CLOCK_WAIT_MS: CLOCK_WAIT_MS, CLOCK_FLOOR_MS: CLOCK_FLOOR_MS,
+    restoreTarget: restoreTarget, repairModes: repairModes,
     PROVE_RETRY_MS: PROVE_RETRY_MS,
     realSystemState: realSystemState, recmgrCrashKey: recmgrCrashKey, retryPlan: retryPlan, codingMoved: codingMoved, keepRestartRecords: keepRestartRecords, RECORD_MAX: RECORD_MAX, RECORD_BOOTS: RECORD_BOOTS,
 };

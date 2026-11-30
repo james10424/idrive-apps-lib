@@ -936,7 +936,6 @@ void Server::on_json(Client &c, const std::string &body, int64_t now_ms)
                                  {"render_state", "1"},
                                  {"samplers", "1"},
                                  {"host_layers", "1"},
-                                 {"cutout", "1"},
                                  {"host_hide", "1"},
                                  {"fresh_ms", "1"},
                                  {"canvas", "1"},
@@ -949,6 +948,7 @@ void Server::on_json(Client &c, const std::string &body, int64_t now_ms)
                                  {"text", comp_->texts() ? "1" : "0"},
                                  {"scene_anim", comp_->sequences() ? "1" : "0"},
                                  {"over_order", "1"},
+                                 {"cutout", comp_->cutouts() ? "1" : "0"},
 #ifdef __linux__
                                  {"shm_frames", "1"},
                                  {"bin_slot", "1"},
@@ -1349,9 +1349,10 @@ void Server::op_font(Client &c, const cr::Json &j)
     c.assets[ref] = id;
 }
 
-/* {op: "cutout", target, x, y, w, h}: none of the service's layers on the
- * target draw inside the rect (a pop-up of the display's own shows through);
- * without w and h, or with either 0, the client's cut-out goes (PROTOCOL.md). */
+/* {op: "cutout", target, id, x, y, w, h}: none of the service's layers on
+ * the target draw inside the rect (a pop-up of the display's own shows
+ * through); without w and h, or with either 0, the client's cut-out id goes
+ * (PROTOCOL.md "Cut-outs"). */
 void Server::op_cutout(Client &c, const cr::Json &j)
 {
     const int target = slots_->index(str(j, "target"));
@@ -1360,24 +1361,30 @@ void Server::op_cutout(Client &c, const cr::Json &j)
         return;
     }
     const TargetSpec &spec = slots_->targets()[target];
-    double x = 0, y = 0, w = 0, h = 0;
+    double id = 0, x = 0, y = 0, w = 0, h = 0;
     std::string err;
-    if (!num(j, "x", 0, spec.width, &x, &err) || !num(j, "y", 0, spec.height, &y, &err) ||
-        !num(j, "w", 0, spec.width, &w, &err) || !num(j, "h", 0, spec.height, &h, &err)) {
+    if (!num(j, "id", 0, 255, &id, &err) || !num(j, "x", 0, spec.width, &x, &err) ||
+        !num(j, "y", 0, spec.height, &y, &err) || !num(j, "w", 0, spec.width, &w, &err) ||
+        !num(j, "h", 0, spec.height, &h, &err)) {
         error(c, "cutout", 0, err);
+        return;
+    }
+    if (id != (double)(int)id) {
+        error(c, "cutout", 0, "id is a whole number from 0 to 255");
         return;
     }
     Rect r;
     r.x = (int32_t)x;
     r.y = (int32_t)y;
-    r.w = (uint32_t)std::min(w, spec.width - x);
-    r.h = (uint32_t)std::min(h, spec.height - y);
+    r.w = std::min((uint32_t)w, spec.width - (uint32_t)r.x);
+    r.h = std::min((uint32_t)h, spec.height - (uint32_t)r.y);
     const bool on = r.w && r.h;
-    if (!comp_->cutout(c.id, target, on ? &r : nullptr, &err)) {
+    if (!comp_->cutout(c.id, target, (uint32_t)id, on ? &r : nullptr, &err)) {
         error(c, "cutout", 0, err);
         return;
     }
-    log_info("client %llu (%s): target %s cut-out %s", (unsigned long long)c.id, c.app.c_str(), spec.name.c_str(),
+    log_info("client %llu (%s): target %s cut-out %u %s", (unsigned long long)c.id, c.app.c_str(), spec.name.c_str(),
+             (unsigned)id,
              on ? (std::to_string(r.x) + "," + std::to_string(r.y) + " " + std::to_string(r.w) + "x" +
                    std::to_string(r.h)).c_str()
                 : "off");

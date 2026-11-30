@@ -1741,7 +1741,15 @@ a parked car stays off far longer. So while a run of the patch in memory
 is healthy, the watcher writes when it last saw it (`seen`, by the wall
 clock) at the healthy minute and every minute after, and at the next
 start the boot step takes the time from `seen` to this boot's start
-(`/proc/stat`'s `btime`). A start that ended with no record (no shutdown
+(`/proc/stat`'s `btime`). At its start the boot step snapshots the
+modification times of any restart records on disk (in case `recmgr` or
+`crashhandler` deletes them while it runs). On a cold start the wall
+clock begins at the firmware's build time (before 2025) and
+`timemanager.service`, which starts in parallel with the boot step, sets
+it a few seconds into the boot; when the step has a patch to arm and the
+clock reads before 2025, it polls the wall clock up to 10 s before
+counting and arming, then re-reads `/proc/stat`'s `btime` (which moves
+with the clock). A start that ended with no record (no shutdown
 record and no restart record) and was followed by 3 minutes or more off
 ends in order. A loop's time off is at most the minute between two
 `seen` plus its restart, so a loop that resets the head unit at any point
@@ -1885,9 +1893,10 @@ again. Over another build (a firmware update) it writes nothing and clears
 the counter. aapd.conf another file than its backup, or with a backup that
 does not match its record, is left while aapd is restored. A restore takes
 a second or two; every remount is bounded (10 s), and the step gives up at
-46 s whatever hangs (10 s waiting for the other boot step's restore, the two
+56 s whatever hangs (up to 10 s waiting for the wall clock to be set, up to
+10 s waiting for the other boot step's restore, the two
 run side by side and share the remount lock, then the restore's bound) and
-exits by 56 s, after one bounded try to put `/` back read-only and
+exits by 66 s, after one bounded try to put `/` back read-only and
 releasing the lock. CarPlay waits for the step 75 s at most
 (`TimeoutStartSec`). CarPlay does
 not require the step: it starts when the step has exited, failed or timed
