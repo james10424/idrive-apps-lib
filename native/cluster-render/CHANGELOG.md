@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+Live video on the HUD or cluster no longer stays sheared (diagonal bands, a green strip) when a compressed texture goes up after it: its texture is made again a second later.
+
 ## 0.8.20
 
 On an anomaly (a target lost, the display service's heartbeat replies stopping, a refused flush or write, a scene removed) the log gets the last 60 s, a line a second of what was written to the cluster, and every RAMSES call and app request of the last 10 s; the log can grow to 4 MB.

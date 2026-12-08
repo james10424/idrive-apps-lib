@@ -4044,12 +4044,49 @@ static void value_keys()
        g->made_by[1] == 2 * key_bytes(big) && g->made_by[2] == key_bytes(layer_keys));
 }
 
+/* The KOMBI draws a video texture made before a compressed one sheared for
+ * good (Dec 8 2026): a compressed texture made remakes the video layers'
+ * objects kRemakeVideosMs later, once for a burst, the newest frame in them. */
+static void videos_remade_after_compressed()
+{
+    Rig r;
+    std::string err;
+    const uint32_t id = r.comp->add_video(1, r.map, params(Klass::Content, R(0, 0, W, H), true), VideoParams(), r.now, &err);
+    const std::vector<uint8_t> a = frame(1);
+    static_cast<VideoLayer *>(r.comp->layer(1, id))->offer(a.data(), r.now);
+    r.step(10);
+    r.slots.on_shown(0x010004f0, r.now);
+    r.step(10);
+    FakeGraph *g = r.g("map");
+    auto atlas_buf = [&]() {
+        const VideoView w = video_view(g);
+        return w.atlas ? g->shown.quads[w.atlas_quad].textures["u_image"] : 0;
+    };
+    const int before = g ? atlas_buf() : 0;
+    AssetParams ap;
+    ap.format = TexFormat::ETC2RGBA;
+    ap.w = ap.h = 4;
+    const uint32_t etc = r.comp->add_asset(2, r.map, ap, &err);
+    std::vector<uint8_t> block(16, 7);
+    r.comp->asset(2, etc)->update({}, block.data(), block.size(), &err);
+    r.run(500);
+    ok("a compressed texture made: the video's atlas stays until kRemakeVideosMs", etc && before && atlas_buf() == before);
+    r.run(700);
+    const VideoView v = video_view(g);
+    const int after = atlas_buf();
+    ok("then the video's objects are made again, its frame written whole in them",
+       v.atlas && after && after != before && v.atlas->px == rounded(a) && g->shown.quads[v.atlas_quad].visible);
+    r.run(2000);
+    ok("once: not again without another compressed texture", atlas_buf() == after);
+}
+
 int main()
 {
     image_first_upload();
     repeats();
     share_hud();
     video_basics();
+    videos_remade_after_compressed();
     packed_motion();
     always_packed();
     always_packed_again();

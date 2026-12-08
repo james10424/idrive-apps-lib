@@ -823,6 +823,13 @@ private:
     void reconcile_drop(int ti, VideoPlan &pl);
     void reconcile_make(int ti, const VideoPlan &pl);
     void attach_composite(Target &t);
+    /* Every attached video layer's (and composite's) objects made again: the
+     * KOMBI draws a video texture made before a compressed one sheared for
+     * good (diagonal bands, a green strip), Dec 8 2026; one made after is
+     * drawn right. Due kRemakeVideosMs after the last compressed texture of
+     * a burst. */
+    void remake_videos();
+    static const int64_t kRemakeVideosMs = 1000;
     /* Video buffers in the target's scene: its videos drawing themselves
      * and its composite. */
     uint32_t video_buffers(int ti) const;
@@ -1031,6 +1038,7 @@ private:
     uint64_t status_gen_ = 1;
     bool arrangement_dirty_ = true;
     int64_t now_ms_ = 0;
+    int64_t remake_videos_ms_ = -1;   /* when remake_videos() is due, -1 none */
     std::vector<FpsRequest> fps_requests_;
     bool capped_ = false;   /* a video's clock may be held: cap_videos() has work */
     std::vector<Layer *> staged_scratch_;

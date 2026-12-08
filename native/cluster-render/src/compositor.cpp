@@ -2332,6 +2332,10 @@ void Compositor::fade(int ti, Target &t, int64_t now_ms)
 void Compositor::render(int64_t now_ms)
 {
     now_ms_ = now_ms;
+    if (remake_videos_ms_ >= 0 && now_ms >= remake_videos_ms_) {
+        remake_videos_ms_ = -1;
+        remake_videos();
+    }
     /* The HUD's share of the budget, while a target that writes from it is
      * asked for and has a layer: up to kSharePct of each refill, what it does
      * not spend going back at once. */
@@ -2486,8 +2490,11 @@ void Compositor::render_target(int ti, Target &t, int64_t now_ms)
             continue;
         const int had = a.buffer();
         const Stage s = a.stage(now_ms);
-        if (a.buffer() != had)   /* an immutable asset's texture, made now */
+        if (a.buffer() != had) {   /* an immutable asset's texture, made now */
             rebind(a.id());
+            if (a.buffer() && a.immutable())
+                remake_videos_ms_ = now_ms + kRemakeVideosMs;
+        }
         if (s == Stage::Idle) {
             if (a.pending())
                 t.held_back = true;
@@ -3187,6 +3194,8 @@ int64_t Compositor::wake_in_ms(int64_t now_ms) const
         if (w > 0 && (best < 0 || w < best))
             best = w;
     };
+    if (remake_videos_ms_ >= 0)
+        at(std::max<int64_t>(1, remake_videos_ms_ - now_ms));
     for (const auto &kv : layers_)
         if (slots_->flushing(kv.second.layer->target()))
             at(kv.second.layer->wake_in_ms(now_ms));
@@ -3816,6 +3825,30 @@ void Compositor::attach_composite(Target &t)
         t.composite_error.clear();
     }
     t.dirty = true;
+}
+
+void Compositor::remake_videos()
+{
+    int n = 0;
+    for (auto &kv : layers_) {
+        Entry &e = kv.second;
+        if (e.layer->layer_kind() != LayerKind::Video || !e.layer->attached())
+            continue;
+        Target &t = targets_[e.layer->target()];
+        e.layer->detach(true);
+        attach(e, t);
+        n++;
+    }
+    for (Target &t : targets_)
+        if (t.composite && t.composite->attached()) {
+            t.composite->detach(true);
+            attach_composite(t);
+            n++;
+        }
+    if (n)
+        log_info("video: %d video texture%s made again after a compressed texture (the KOMBI shears a video texture "
+                 "made before one)",
+                 n, n == 1 ? "" : "s");
 }
 
 void Compositor::reconcile()
