@@ -275,7 +275,7 @@ void log(char level, const char *fmt, ...)
 {
     if (level == 'E')
         log_errors.fetch_add(1, std::memory_order_relaxed);
-    char line[1024];
+    char line[2048];   /* the history's lines (link_trace.h) are long */
     va_list ap;
     va_start(ap, fmt);
     vsnprintf(line, sizeof line, fmt, ap);
@@ -294,8 +294,8 @@ void log(char level, const char *fmt, ...)
 size_t log_file_cap(long kb)
 {
     if (kb < 16 || kb > 16384) {
-        log('W', "log_file_kb %ld is not from 16 to 16384; 512 it is", kb);
-        kb = 512;
+        log('W', "log_file_kb %ld is not from 16 to 16384; 4096 it is", kb);
+        kb = 4096;
     }
     return (size_t)kb * 1024;
 }

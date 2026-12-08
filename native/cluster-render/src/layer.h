@@ -85,6 +85,11 @@ enum class LayerKind { Video, Image, Effect, Mesh, Text };
 struct WriteStats {
     uint64_t frames = 0, bytes = 0, failed = 0, holds = 0;
     uint64_t age_ms = 0;   /* a video's frames' ages at their flush (offer to flush), summed */
+    /* Of the frames: written whole, in rects (partial, and their rects),
+     * or as packed 4x4 blocks. */
+    uint64_t whole = 0, partial = 0, rects = 0, packed = 0;
+    /* A video's longest offer to flush since clear_age_peak(); -1: none. */
+    int64_t age_peak_ms = -1;
 };
 
 /* The uniforms a client sets on one quad or part, kept so a new scene gets
@@ -219,6 +224,8 @@ public:
     /* A line for the status: what it wrote. */
     virtual std::string stats() const { return ""; }
     virtual WriteStats write_stats() const { return WriteStats(); }
+    /* WriteStats::age_peak_ms starts again. */
+    virtual void clear_age_peak() {}
     virtual uint64_t budget_holds() const { return 0; }
     /* Pixel bytes its buffers hold in the scene; 0 when not attached. */
     virtual size_t buffer_bytes() const { return 0; }
@@ -372,6 +379,8 @@ private:
     void opq_resolve();
     void opq_summary();
     uint64_t writes_ = 0, bytes_ = 0, failed_ = 0, held_budget_ = 0;
+    uint64_t whole_writes_ = 0, partial_writes_ = 0, rects_ = 0;
+    size_t staged_rects_ = 0;   /* the last stage()'s rects; 0: whole */
 };
 
 /* A fragment shader over params.rect (GLSL ES 1.00, varying v_uv from the

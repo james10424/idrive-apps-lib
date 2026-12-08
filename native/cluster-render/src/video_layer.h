@@ -59,6 +59,7 @@
 #define CRS_VIDEO_LAYER_H
 
 #include "layer.h"
+#include "link_trace.h"
 #include "occlusion.h"
 
 namespace crs {
@@ -140,6 +141,10 @@ public:
     int64_t wake_in_ms(int64_t now_ms) const override;
     std::string stats() const override;
     WriteStats write_stats() const override;
+    void clear_age_peak() override { age_peak_ms_ = -1; }
+    /* What it did since next_second() (link_trace.h). */
+    const VideoSecond &second() const { return sec_; }
+    void next_second() { sec_ = VideoSecond(); }
     uint64_t budget_holds() const override { return held_budget_; }
     size_t buffer_bytes() const override;
     bool fades() const override { return true; }
@@ -295,6 +300,9 @@ private:
     Rect edge_at_;                               /* the rect they were made for */
     void make_edge_quads();
     void drop_edge_quads();
+    /* setData into buf, counted in sec_. */
+    bool write_buf(int buf, uint32_t x, uint32_t y, uint32_t w, uint32_t h, const uint8_t *px, size_t bytes);
+    VideoSecond sec_;
     /* parked_: a failed exact write left the atlas unlike any frame; the
      * target holds its flushes until the next whole write. first_: the
      * scene's first write is still to go. source_: drawn by the composite. */
@@ -318,6 +326,7 @@ private:
     Staged staged_;
 
     uint64_t age_ms_ = 0;   /* the sent frames' ages at their flush, summed */
+    int64_t age_peak_ms_ = -1;   /* the longest since clear_age_peak(); -1: none */
     uint64_t sent_ = 0, same_ = 0, quiet_ = 0, superseded_ = 0, settled_ = 0, failed_ = 0, refused_ = 0,
              bytes_ = 0, whole_writes_ = 0, partial_writes_ = 0, rects_ = 0, packed_writes_ = 0, refines_ = 0,
              held_budget_ = 0;

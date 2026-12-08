@@ -9,6 +9,7 @@
 #endif
 
 #include <algorithm>
+#include <cstring>
 
 #include "log.h"
 
@@ -36,10 +37,20 @@ Service::Service(Gpu *gpu, Port *port, const ServiceConfig &cfg) : cfg_(cfg), sl
     slots_.set_scenes(comp_.get());
     Governor *gov = &comp_->governor();
     slots_.on_evidence = [this, gov](Evidence e, const std::string &detail, int64_t now_ms) {
-        if (e == Evidence::Removal)
-            log_info("%s", trace_.recent_text().c_str());
         gov->evidence(e, now_ms, detail);
+        if (e == Evidence::Removal)
+            anomaly(std::string(evidence_name(e)) + ": " + detail, now_ms);
     };
+    slots_.on_incident = [this](const std::string &what, int64_t now_ms) { anomaly(what, now_ms); };
+    comp_->on_evidence = [this](Evidence e, const std::string &detail, int64_t now_ms) {
+        if (e == Evidence::FlushFailure || e == Evidence::WriteRefused)
+            anomaly(std::string(evidence_name(e)) + ": " + detail, now_ms);
+    };
+    std::vector<std::string> names;
+    for (const TargetSpec &t : cfg_.targets)
+        names.push_back(t.name);
+    trace_.set_targets(names);
+    set_call_trace(&trace_);
     slots_.budget_text = [gov]() {
         return "cap " + std::to_string((unsigned long long)(gov->cap() / 1024)) + " ceiling " +
                std::to_string((unsigned long long)(gov->ceiling() / 1024));
@@ -52,6 +63,11 @@ Service::Service(Gpu *gpu, Port *port, const ServiceConfig &cfg) : cfg_(cfg), sl
 #ifdef __GLIBC__
     release_memory = [] { malloc_trim(0); };
 #endif
+}
+
+Service::~Service()
+{
+    unset_call_trace(&trace_);
 }
 
 bool Service::start(std::string *err)
@@ -95,6 +111,7 @@ int Service::timeout_ms(int64_t now_ms) const
 
 void Service::after_poll(const std::vector<pollfd> &fds, size_t first, int64_t now_ms)
 {
+    trace_.set_now(now_ms);
     server_->handle(fds, first, now_ms);
     comp_->arrange(now_ms);
     slots_.follow(now_ms);
@@ -187,41 +204,103 @@ std::string read_table(const std::string &path)
 
 }  // namespace
 
-void Service::sample(int64_t now_ms)
+void Service::measure(int64_t now_ms, bool commit, LinkTrace::Second *s)
 {
     /* A layer gone since takes its counts with it: that second counts 0. */
     auto since = [](uint64_t now, uint64_t then) { return now >= then ? now - then : 0; };
     WriteStats w;
-    bool shown = false;
     for (size_t i = 0; i < slots_.targets().size(); i++) {
         const WriteStats t = comp_->write_stats((int)i);
         w.frames += t.frames;
         w.bytes += t.bytes;
         w.holds += t.holds;
         w.age_ms += t.age_ms;
+    }
+    s->end_ms = now_ms;
+    s->kb = since(w.bytes, written_.bytes) / 1024;
+    s->holds = since(w.holds, written_.holds);
+    /* Each layer that wrote; one whose counts went down is a new layer
+     * with the same id, counted from 0. */
+    comp_->layer_writes(&layers_now_);
+    for (const Compositor::LayerWrites &l : layers_now_) {
+        s->flush_ms = std::max(s->flush_ms, l.w.age_peak_ms);
+        WriteStats then;
+        for (const Compositor::LayerWrites &p : layers_then_)
+            if (p.target == l.target && p.id == l.id && std::strcmp(p.kind, l.kind) == 0) {
+                if (l.w.frames >= p.w.frames && l.w.bytes >= p.w.bytes && l.w.failed >= p.w.failed)
+                    then = p.w;
+                break;
+            }
+        LinkTrace::LayerSecond ls;
+        ls.target = l.target;
+        ls.id = l.id;
+        ls.kind = l.kind;
+        ls.frames = (uint32_t)since(l.w.frames, then.frames);
+        ls.whole = (uint32_t)since(l.w.whole, then.whole);
+        ls.partial = (uint32_t)since(l.w.partial, then.partial);
+        ls.packed = (uint32_t)since(l.w.packed, then.packed);
+        ls.rects = (uint32_t)since(l.w.rects, then.rects);
+        ls.failed = (uint32_t)since(l.w.failed, then.failed);
+        ls.bytes = since(l.w.bytes, then.bytes);
+        ls.video = l.video;
+        ls.v = l.v;
+        const VideoSecond &v = l.v;
+        const bool did = v.in || v.repeats || v.exact || v.packed || v.holds || v.flips || v.hides || v.set_data;
+        if (ls.frames || ls.whole || ls.partial || ls.packed || ls.failed || ls.bytes || (l.video && did))
+            s->add_layer(ls);
+    }
+    for (size_t i = 0; i < slots_.targets().size() && i < (size_t)LinkTrace::kTargets; i++)
+        s->flush[i] = comp_->flush_second((int)i);
+    /* Read only while writes go. */
+    if (s->kb)
+        for (const std::string &path : cfg_.tcp_tables) {
+            std::string peer;
+            const int64_t q = deepest_send_queue(read_table(path), &peer);
+            if (q >= 0 && q / 1024 >= s->queue_kb) {
+                s->queue_kb = q / 1024;
+                s->set_peer(peer);
+            }
+        }
+    if (heartbeats) {
+        /* Counted since the display was last available: fewer is a new count. */
+        const Heartbeats b = heartbeats();
+        const bool again = b.sent < beats_.sent || b.replies < beats_.replies;
+        s->hb_sent = (int64_t)(again ? b.sent : b.sent - beats_.sent);
+        s->hb_replies = (int64_t)(again ? b.replies : b.replies - beats_.replies);
+        s->hb_gap_ms = b.since_reply_ms;
+        if (commit)
+            beats_ = b;
+    }
+    if (commit) {
+        written_ = w;
+        layers_then_.swap(layers_now_);
+        comp_->next_second();
+    }
+}
+
+void Service::sample(int64_t now_ms)
+{
+    bool shown = false;
+    for (size_t i = 0; i < slots_.targets().size(); i++) {
         const TargetSpec &spec = slots_.targets()[i];
         shown = shown || (slots_.status((int)i).state == TargetState::Shown && spec.follows.empty() && !spec.share);
     }
     LinkTrace::Second s;
-    s.kb = since(w.bytes, written_.bytes) / 1024;
-    s.holds = since(w.holds, written_.holds);
-    const uint64_t frames = since(w.frames, written_.frames);
-    if (frames)
-        s.flush_ms = (int64_t)(since(w.age_ms, written_.age_ms) / frames);
-    /* Read only while writes go. */
-    if (s.kb)
-        for (const std::string &path : cfg_.tcp_tables) {
-            std::string peer;
-            const int64_t q = deepest_send_queue(read_table(path), &peer);
-            if (q >= 0 && q / 1024 >= s.queue_kb) {
-                s.queue_kb = q / 1024;
-                s.peer = peer;
-            }
-        }
+    measure(now_ms, true, &s);
     trace_.add(s);
-    written_ = w;
     memory_->update(shown ? now_ms - second_ms_ : 0, comp_->governor().removal_level() / 1024);
     second_ms_ = now_ms;
+}
+
+void Service::anomaly(const std::string &why, int64_t now_ms)
+{
+    LinkTrace::Second partial;
+    if (second_ms_ >= 0)
+        measure(now_ms, false, &partial);
+    std::vector<std::string> lines;
+    trace_.dump(why, now_ms, second_ms_ >= 0 ? &partial : nullptr, &lines);
+    for (const std::string &l : lines)
+        log_info("%s", l.c_str());
 }
 
 void Service::log_minute(int64_t now_ms)

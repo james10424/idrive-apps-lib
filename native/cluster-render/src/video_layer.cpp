@@ -166,6 +166,7 @@ void VideoLayer::offer(const uint8_t *atlas, int64_t now_ms)
     front_pending_ = true;
     front_ms_ = last_frame_ms_ = picture_ms_ = now_ms;
     have_ = true;
+    sec_.in++;
 }
 
 void VideoLayer::on_screen_again(int64_t now_ms)
@@ -191,6 +192,7 @@ void VideoLayer::repeat(int64_t now_ms)
         repeated_ = true;
     front_pending_ = true;
     front_ms_ = last_frame_ms_ = now_ms;
+    sec_.repeats++;
 }
 
 void VideoLayer::to_source()
@@ -239,6 +241,7 @@ void VideoLayer::canvas_changed(int64_t now_ms)
     front_pending_ = true;
     front_ms_ = last_frame_ms_ = picture_ms_ = now_ms;
     have_ = true;
+    sec_.in++;
 }
 
 bool VideoLayer::due(int64_t now_ms)
@@ -249,22 +252,25 @@ bool VideoLayer::due(int64_t now_ms)
 
 void VideoLayer::hide(const uint8_t *tiles)
 {
+    const bool was = hiding_;
     hiding_ = false;
     shown_drawn_ = g_ && drawn_;
-    if (!tiles || no_hide_ || p_.always_packed)   /* the packed quad hides nothing */
-        return;
-    hidden_.assign(tiles, tiles + planner_.tiles());
-    hiding_ = std::find(hidden_.begin(), hidden_.end(), 1) != hidden_.end();
+    if (tiles && !no_hide_ && !p_.always_packed) {   /* the packed quad hides nothing */
+        hidden_.assign(tiles, tiles + planner_.tiles());
+        hiding_ = std::find(hidden_.begin(), hidden_.end(), 1) != hidden_.end();
+    }
+    sec_.hides += hiding_ != was;
 }
 
 void VideoLayer::occluded(const Coverage &cov, const Shown &s)
 {
+    const bool was = hiding_;
     shown_drawn_ = g_ && s.drawn;
-    if (!shown_drawn_ || cov.empty() || s.turned || no_hide_ || p_.always_packed) {
+    if (!shown_drawn_ || cov.empty() || s.turned || no_hide_ || p_.always_packed)
         hiding_ = false;
-        return;
-    }
-    hiding_ = hidden_tiles(cov, p_.w, p_.h, s.rect, &hidden_);
+    else
+        hiding_ = hidden_tiles(cov, p_.w, p_.h, s.rect, &hidden_);
+    sec_.hides += hiding_ != was;
 }
 
 void VideoLayer::occlude(Coverage *cov, const Shown &s)
@@ -525,6 +531,7 @@ void VideoLayer::detach(bool drop)
 
 void VideoLayer::show_blocks(bool on)
 {
+    sec_.flips += g_ && on != blocks_shown_;
     blocks_shown_ = on;
     if (!g_)
         return;
@@ -628,6 +635,7 @@ Stage VideoLayer::stage(int64_t now_ms)
     const bool paced = pacer_.ready(now_ms);
     if (!paced && !(force_ && uncover)) {
         held_budget_++;
+        sec_.holds++;
         return Stage::Idle;
     }
     /* A forced write (compositor.h) hides nothing. With packed blocks it is
@@ -643,10 +651,29 @@ Stage VideoLayer::stage(int64_t now_ms)
             return Stage::Idle;
         }
         hiding_ = false;
-        if (p_.pan_blocks && !first_ && !p_.always_packed)
-            return stage_blocks(now_ms, front_pending_);
     }
-    return stage_exact(now_ms, front_pending_);
+    const bool fresh = front_pending_;
+    const Stage r = forced_write_ && p_.pan_blocks && !first_ && !p_.always_packed ? stage_blocks(now_ms, fresh)
+                                                                                      : stage_exact(now_ms, fresh);
+    if (r == Stage::Wrote) {
+        sec_.settle += settle && !fresh;
+        sec_.forced += forced_write_;
+        sec_.uncover += uncover;
+    }
+    return r;
+}
+
+bool VideoLayer::write_buf(int buf, uint32_t x, uint32_t y, uint32_t w, uint32_t h, const uint8_t *px, size_t bytes)
+{
+    sec_.set_data++;
+    sec_.set_data_bytes += bytes;
+    if ((uint64_t)w * h > (uint64_t)sec_.max_w * sec_.max_h) {
+        sec_.max_w = w;
+        sec_.max_h = h;
+    }
+    const bool ok = g_->write(buf, x, y, w, h, px);
+    sec_.set_data_failed += !ok;
+    return ok;
 }
 
 /* always_packed: the blocks of the picture the plan's atlas rects touch (one
@@ -758,7 +785,7 @@ size_t VideoLayer::write_packed(const std::vector<PixelRect> &rects, bool whole,
                             packed_.data() + ((size_t)(b.y + y) * bw + b.x) * 8, (size_t)b.w * 8);
             px = block_scratch_.data();
         }
-        if (!g_->write(block_buf_[block_bank_], 2 * b.x, b.y, 2 * b.w, b.h, px)) {
+        if (!write_buf(block_buf_[block_bank_], 2 * b.x, b.y, 2 * b.w, b.h, px, n)) {
             *written = false;
             return bytes;
         }
@@ -857,7 +884,9 @@ Stage VideoLayer::stage_exact(int64_t now_ms, bool fresh)
     } else {
         staged_.accepted = crk::write_rects(
             front_.data(), p_.w, 1, staged_.rects, &rect_scratch_,
-            [this](const uint8_t *px, const PixelRect &r) { return g_->write(atlas_buf_, r.x, r.y, r.w, r.h, px); },
+            [this](const uint8_t *px, const PixelRect &r) {
+                return write_buf(atlas_buf_, r.x, r.y, r.w, r.h, px, (size_t)r.w * r.h);
+            },
             &written);
     }
     if (!written) {
@@ -876,6 +905,16 @@ Stage VideoLayer::stage_exact(int64_t now_ms, bool fresh)
     }
     parked_ = false;
     show_blocks(p_.always_packed || (refine ? false : blocks_shown_));
+    if (p_.always_packed) {
+        sec_.packed++;
+        sec_.packed_rects += (uint32_t)packed_out_.size();
+        sec_.packed_bytes += staged_.raw;
+    } else {
+        sec_.exact++;
+        sec_.exact_rects += (uint32_t)staged_.rects.size();
+        sec_.exact_bytes += staged_.raw;
+    }
+    sec_.refine += refine;
     return Stage::Wrote;
 }
 
@@ -895,8 +934,8 @@ Stage VideoLayer::stage_blocks(int64_t, bool fresh)
     staged_.was_shown = blocks_shown_;
     staged_.was_parked = parked_;
     staged_.raw = packed_.size();
-    bool written = g_->write(block_buf_[staged_.next_bank], 0, 0, crk::block_texels_w(p_.w),
-                             crk::block_texels_h(p_.h), packed_.data());
+    bool written = write_buf(block_buf_[staged_.next_bank], 0, 0, crk::block_texels_w(p_.w),
+                             crk::block_texels_h(p_.h), packed_.data(), packed_.size());
     staged_.accepted = written ? packed_.size() : 0;
     if (!written)
         refused_++;
@@ -910,6 +949,9 @@ Stage VideoLayer::stage_blocks(int64_t, bool fresh)
     }
     parked_ = false;   /* the stale atlas is hidden in this flush */
     show_blocks(true);
+    sec_.packed++;
+    sec_.packed_rects++;
+    sec_.packed_bytes += staged_.raw;
     return Stage::Wrote;
 }
 
@@ -964,7 +1006,9 @@ void VideoLayer::committed(bool ok, int64_t now_ms)
     }
     if (s.fresh) {
         sent_++;
-        age_ms_ += (uint64_t)std::max<int64_t>(0, now_ms - s.offered_ms);
+        const int64_t age = std::max<int64_t>(0, now_ms - s.offered_ms);
+        age_ms_ += (uint64_t)age;
+        age_peak_ms_ = std::max(age_peak_ms_, age);
     }
     bytes_ += s.raw;
     pacer_.spend(s.raw);
@@ -1035,6 +1079,11 @@ WriteStats VideoLayer::write_stats() const
     w.bytes = bytes_;
     w.failed = failed_;
     w.holds = held_budget_;
+    w.whole = whole_writes_;
+    w.partial = partial_writes_;
+    w.rects = rects_;
+    w.packed = packed_writes_;
+    w.age_peak_ms = age_peak_ms_;
     return w;
 }
 

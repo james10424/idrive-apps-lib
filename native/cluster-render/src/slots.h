@@ -622,6 +622,9 @@ public:
      * takes, a slot the display locks (reported disabled), a refusal or no
      * answer is arbitration, not evidence. */
     std::function<void(Evidence, const std::string &detail, int64_t now_ms)> on_evidence;
+    /* A shown target lost, every cause, after its INCIDENT line: "target
+     * hud lost: display service gone". */
+    std::function<void(const std::string &what, int64_t now_ms)> on_incident;
     /* The RAMSES console's line counts (RamsesConsole::counts_text). */
     std::function<std::string(int64_t now_ms)> console_text;
     /* Since when the RAMSES console has been live without a break, -1: not
@@ -753,7 +756,7 @@ private:
 
     void set(int i, TargetState s, Holder h, const std::string &reason, int64_t now_ms, int64_t retry_ms = -1);
     /* Incidents (above): the lost line of target i's open incident. */
-    void log_incident(int i, TargetState s, Holder h, const std::string &reason);
+    void log_incident(int i, TargetState s, Holder h, const std::string &reason, int64_t now_ms);
     void acquire(int i, int64_t now_ms);
     /* Kept through a lock instead of released; false: the port cannot. */
     bool keep(int i, int64_t now_ms);

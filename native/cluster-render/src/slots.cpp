@@ -489,7 +489,7 @@ std::string SlotManager::table_text() const
     return s;
 }
 
-void SlotManager::log_incident(int i, TargetState s, Holder h, const std::string &reason)
+void SlotManager::log_incident(int i, TargetState s, Holder h, const std::string &reason, int64_t now_ms)
 {
     Target &t = t_[i];
     std::string why;
@@ -523,6 +523,8 @@ void SlotManager::log_incident(int i, TargetState s, Holder h, const std::string
     log_warn("INCIDENT target %s lost: %s%s, since-shown %lld s", specs_[i].name.c_str(), why.c_str(), budget.c_str(),
              (long long)(t.incident_shown_ms / 1000));
     t.incident_logged = true;
+    if (on_incident)
+        on_incident("target " + specs_[i].name + " lost: " + why, now_ms);
 }
 
 void SlotManager::set(int i, TargetState s, Holder h, const std::string &reason, int64_t now_ms, int64_t retry_ms)
@@ -537,12 +539,12 @@ void SlotManager::set(int i, TargetState s, Holder h, const std::string &reason,
             t.incident_asked = false;
             /* A loss the next table report decides: logged once it has. */
             if (!t.verdict)
-                log_incident(i, s, h, reason);
+                log_incident(i, s, h, reason, now_ms);
         } else if (t.incident_ms >= 0) {
             /* The loss's first state once the verdict is in, or given up. */
             if (!t.incident_logged && !t.verdict)
                 log_incident(i, s == TargetState::Shown ? st.state : s, s == TargetState::Shown ? st.holder : h,
-                             s == TargetState::Shown ? st.reason : reason);
+                             s == TargetState::Shown ? st.reason : reason, now_ms);
             if (s == TargetState::Shown) {
                 const char *path = !t.incident_asked ? "shown again by the display"
                                    : t.remapped        ? "fast re-map"

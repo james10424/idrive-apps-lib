@@ -10,6 +10,7 @@
 #define CRS_DCSM2_LINK_H
 
 #include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -40,6 +41,12 @@ public:
     /* Readable when something is queued; then drain() on the render thread. */
     int fd() const { return wake_[0]; }
     void drain(Dcsm2Port *port, int64_t now_ms);
+    /* Called by drain() after the line of a heartbeat silence ("dcsm: no
+     * heartbeat reply ..."), with that line. */
+    std::function<void(const std::string &what, int64_t now_ms)> on_anomaly;
+    /* Heartbeats sent and replies since Dcsm2 was last available, and ms
+     * since the last reply (-1: none yet); zeros before start(). */
+    void heartbeats(uint64_t *sent, uint64_t *replies, int64_t *since_reply_ms) const;
 
     void fetch(uint64_t scene) override;
     void map(uint64_t scene, uint32_t content_class, uint64_t slot) override;
@@ -50,7 +57,7 @@ public:
 
 private:
     struct Event {
-        enum Kind { Availability, Reply, Fetch, Map, Slots, Heartbeat, Undecoded, Subscription, Log } kind;
+        enum Kind { Availability, Reply, Fetch, Map, Slots, Heartbeat, Undecoded, Subscription, Log, Anomaly } kind;
         explicit Event(Kind k) : kind(k) {}
         bool up = false, ok = false;
         char level = 'I';                   /* Log */

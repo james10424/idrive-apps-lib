@@ -127,6 +127,12 @@ int start(const cld::Config &cfg, char **)
         /* The KOMBI drops a silent client's content: nothing stays kept. */
         slots->drop_kept("heartbeat replies stopped", now_ms);
     };
+    link.on_anomaly = [&service](const std::string &what, int64_t now_ms) { service.anomaly(what, now_ms); };
+    service.heartbeats = [&link]() {
+        Service::Heartbeats b;
+        link.heartbeats(&b.sent, &b.replies, &b.since_reply_ms);
+        return b;
+    };
     Dcsm2Link::Options lo;
     lo.app_name = cfg.str("vsomeip_app");
     lo.client_handle = cfg.has("dcsm_client_handle")

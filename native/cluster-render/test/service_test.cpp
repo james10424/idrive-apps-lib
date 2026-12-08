@@ -4538,7 +4538,8 @@ int main()
 
     {
         /* The remembered ceiling: the run starts there, the status shows it,
-         * a removal lowers it and the 30 s before go to the log. */
+         * a removal lowers it and the seconds before go to the log, at most
+         * once a minute. */
         char tmpl[] = "/tmp/crs-ceiling.XXXXXX";
         const std::string dir = mkdtemp(tmpl) ? tmpl : "/tmp";
         const std::string file = dir + "/upload-ceiling";
@@ -4560,16 +4561,39 @@ int main()
         lr.svc->compositor().governor().activity(lr.now);
         lr.svc->compositor().governor().evidence(Evidence::Removal, lr.now);
         lr.svc->slots().on_evidence(Evidence::Removal, "map: taken: fetch removed", lr.now);
+        lr.svc->anomaly("dcsm: no heartbeat reply", lr.now);
         lr.pump(1100);
         lines.clear();
         cld::log_lines_since(&seq, &lines);
-        bool trace = false;
-        for (const std::string &l : lines)
-            trace = trace || l.find("upload: the ") != std::string::npos;
+        auto count = [](const std::vector<std::string> &ls, const char *what) {
+            int n = 0;
+            for (const std::string &l : ls)
+                n += l.find(what) != std::string::npos;
+            return n;
+        };
         std::ifstream in(file);
         std::string first;
         std::getline(in, first);
-        ok("a removal at 5000: the 30 s before logged, 4500 remembered", trace && first == "ceiling_kb 4500");
+        ok("a removal at 5000: the seconds before logged under a line naming it, 4500 remembered",
+           count(lines, "anomaly: scene removed: map: taken: fetch removed; the history of the last 60 s not yet "
+                        "written (") == 1 &&
+               count(lines, "history -") >= 2 && count(lines, "(under way)") == 1 &&
+               count(lines, "anomaly: end of history") == 1 && first == "ceiling_kb 4500");
+        ok("another anomaly with nothing new: its line alone",
+           count(lines, "anomaly: dcsm: no heartbeat reply (its history went out with the one before)") == 1);
+        lr.pump(1100);
+        lr.svc->anomaly("dcsm: no heartbeat reply", lr.now);
+        lines.clear();
+        cld::log_lines_since(&seq, &lines);
+        ok("a second later: at once, only the seconds since and the one under way",
+           count(lines, "anomaly: dcsm: no heartbeat reply; the history of the last 60 s not yet written (") == 1 &&
+               count(lines, "history -") >= 2 && count(lines, "history -") <= 3);
+        lr.pump(60000);
+        lr.svc->anomaly("target map lost: display service gone", lr.now);
+        lines.clear();
+        cld::log_lines_since(&seq, &lines);   /* the log keeps its newest 60 lines: the dump's last */
+        ok("a minute later: 60 s, a line a second",
+           count(lines, "history -") >= 58 && lines.back().find("anomaly: end of history") != std::string::npos);
         lr.svc.reset();
         if (std::system(("rm -rf " + dir).c_str()) != 0)
             std::printf("cleanup failed\n");

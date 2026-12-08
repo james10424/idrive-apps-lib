@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
  * Copyright (C) 2026 Robert Nisipeanu */
 #include "graph_ramses19.h"
+#include "link_trace.h"
 
 #include <algorithm>
 #include <cctype>
@@ -392,6 +393,7 @@ public:
 
     int buffer(TexFormat f, uint32_t w, uint32_t h, Sampling s, Wrap wrap) override
     {
+        call_note("buffer %ux%u format %d", w, h, (int)f);
         Sampler smp;
         smp.sampling = s;
         smp.u = smp.v = wrap;
@@ -506,6 +508,8 @@ public:
             return false;
         const ramses::status_t s =
             it->second.buffer->setData(reinterpret_cast<const char *>(px), level, x, y, w, h);
+        call_note("setData buf %d level %u %ux%u at %u,%u (%llu B)%s", buf, level, w, h, x, y,
+                  (unsigned long long)w * h * it->second.bpp, ok(s) ? "" : " refused");
         if (!ok(s) && !write_failing_)
             log_error("ramses: setData %ux%u at %u,%u, level %u: %s", w, h, x, y, level, client_.getStatusMessage(s));
         write_failing_ = !ok(s);
@@ -520,6 +524,7 @@ public:
 
     int quad_in(int canvas, int effect, const Rect &r) override
     {
+        call_note("quad effect %d in canvas %d at %d,%d %ux%u", effect, canvas, r.x, r.y, r.w, r.h);
         auto fx = effects_.find(effect);
         if (fx == effects_.end() || (canvas && !canvases_.count(canvas)))
             return 0;
@@ -582,6 +587,7 @@ public:
         if (it->second.has_layout && r == it->second.r)
             return true;
         it->second.r = r;
+        call_note("place quad %d %d,%d %ux%u", quad, r.x, r.y, r.w, r.h);
         return lay_out(it->second);
     }
 
@@ -594,11 +600,13 @@ public:
             t.sy == it->second.t.sy && t.px == it->second.t.px && t.py == it->second.t.py)
             return true;
         it->second.t = t;
+        call_note("turn quad %d rotate %g scale %g %g", quad, (double)t.rotate, (double)t.sx, (double)t.sy);
         return lay_out(it->second);
     }
 
     bool style(int quad, const PartLook &look) override
     {
+        call_note("style quad %d", quad);
         auto q = quads_.find(quad);
         if (q == quads_.end())
             return false;
@@ -616,7 +624,9 @@ public:
         const ramses::Effect *fx = look(quad, &app, &fx_id);
         auto b = buffers_.find(buf);
         const ramses::UniformInput *in = fx && b != buffers_.end() ? find_uniform_cached(fx_id, fx, uniform) : nullptr;
-        return in && ok(app->setInputTexture(*in, *b->second.sampler));
+        const bool good = in && ok(app->setInputTexture(*in, *b->second.sampler));
+        call_note("texture quad %d %s buf %d%s", quad, uniform, buf, good ? "" : " refused");
+        return good;
     }
 
     bool uniform(int quad, const char *name, const float *v, int n) override
@@ -627,6 +637,13 @@ public:
         const ramses::UniformInput *in = fx ? find_uniform_cached(fx_id, fx, name) : nullptr;
         if (!in)
             return false;
+        if (call_noting()) {
+            static const char *const forms[] = {"", "%s %g", "%s %g %g", "%s %g %g %g", "%s %g %g %g %g"};
+            char vals[80];
+            std::snprintf(vals, sizeof vals, forms[n >= 1 && n <= 4 ? n : 0], name, n > 0 ? v[0] : 0.0,
+                          n > 1 ? v[1] : 0.0, n > 2 ? v[2] : 0.0, n > 3 ? v[3] : 0.0);
+            call_note("uniform quad %d %s", quad, vals);
+        }
         ramses::Appearance &a = *app;
         switch (n) {
         case 1: return ok(a.setInputValueFloat(*in, v[0]));
@@ -645,6 +662,7 @@ public:
         const ramses::UniformInput *in = fx ? find_uniform_cached(fx_id, fx, name) : nullptr;
         if (!in)
             return false;
+        call_note("uniform array quad %d %s %u elements, first %g", quad, name, elements, elements ? v[0] : 0.0);
         switch (t) {
         case UniformType::Float: return ok(app->setInputValueFloat(*in, elements, v));
         case UniformType::Vec2: return ok(app->setInputValueVector2f(*in, elements, v));
@@ -656,6 +674,7 @@ public:
 
     bool show(int quad, bool on) override
     {
+        call_note("show %d %s", quad, on ? "on" : "off");
         auto v = views_.find(quad);
         if (v != views_.end()) {
             v->second.shown = on;
@@ -685,6 +704,7 @@ public:
 
     void drop_quad(int quad) override
     {
+        call_note("drop quad %d", quad);
         auto q = quads_.find(quad);
         if (q == quads_.end())
             return;
@@ -787,6 +807,7 @@ public:
 
     void drop_buffer(int buf) override
     {
+        call_note("drop buf %d", buf);
         auto b = buffers_.find(buf);
         if (b == buffers_.end())
             return;
@@ -1412,6 +1433,7 @@ public:
             relayout();
         settle_animations();
         const ramses::status_t s = scene_->flush(ramses::ESceneFlushMode_Synchronous, tag);
+        call_note("scene flush %llu%s", (unsigned long long)tag, ok(s) ? "" : " refused");
         if (!ok(s) && !flush_failing_)
             log_error("ramses: flush %llu: %s", (unsigned long long)tag, client_.getStatusMessage(s));
         flush_failing_ = !ok(s);
@@ -2635,6 +2657,7 @@ public:
     bool flush(uint64_t tag) override
     {
         const ramses::status_t s = scene_->flush(ramses::ESceneFlushMode_Synchronous, tag);
+        call_note("scene flush %llu%s", (unsigned long long)tag, ok(s) ? "" : " refused");
         if (!ok(s) && !flush_failing_)
             log_error("ramses: flush %llu: %s", (unsigned long long)tag, client_.getStatusMessage(s));
         flush_failing_ = !ok(s);

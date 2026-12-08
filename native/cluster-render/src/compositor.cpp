@@ -11,6 +11,7 @@
 #include <set>
 
 #include "block_pack.h"
+#include "link_trace.h"
 #include "log.h"
 #include "yuv_atlas.h"
 
@@ -2593,8 +2594,10 @@ void Compositor::render_target(int ti, Target &t, int64_t now_ms)
     if (failed)
         evidence(spec, Evidence::WriteRefused, now_ms, spec.name);
     const bool clear = !failed && (!hold || !holds(t)) && !(uncover && uncovers(t));
+    t.flush_bytes = bytes;
     if (clear)
         ok = flush(ti, t, now_ms);
+    t.flush_bytes = 0;
     /* A scene file's edits never wait for the layers over it: when its
      * layers hold the flush (a half-written buffer, a write refused now, an
      * uncover the budget defers), it goes for the edits all the same, and
@@ -2640,6 +2643,13 @@ bool Compositor::flush(int ti, Target &t, int64_t now_ms)
             load(made, now_ms);
     }
     const int64_t took = clock_us_() - t0;
+    t.second.flushes++;
+    t.second.failed += !ok;
+    t.second.max_us = std::max(t.second.max_us, took);
+    t.second.bytes += t.flush_bytes;
+    call_note("flush %s %llu: %llu B staged, %lld.%03lld ms%s", spec.name.c_str(), (unsigned long long)t.tag,
+              (unsigned long long)t.flush_bytes, (long long)(took / 1000), (long long)(took % 1000),
+              ok ? "" : ", refused");
     if (!ok)
         evidence(spec, Evidence::FlushFailure, now_ms, spec.name);
     else if (took >= slow_flush_us_)
@@ -2705,6 +2715,8 @@ void Compositor::evidence(const TargetSpec &t, Evidence e, int64_t now_ms, const
         log_info("target %s: %s (the HUD share's: the upload cap stays)", t.name.c_str(), detail.c_str());
     else
         governor_.evidence(e, now_ms, detail);
+    if (on_evidence)
+        on_evidence(e, detail, now_ms);
 }
 
 /* The link counts as carrying load (for the governor) from kLoadBytes a
@@ -3337,6 +3349,53 @@ WriteStats Compositor::write_stats(int target) const
         sum.holds += w.holds;
     }
     return sum;
+}
+
+void Compositor::layer_writes(std::vector<LayerWrites> *out) const
+{
+    out->clear();
+    LayerWrites lw;
+    for (const auto &kv : layers_) {
+        const Layer &l = *kv.second.layer;
+        lw.target = l.target();
+        lw.id = l.id();
+        lw.kind = l.kind();
+        lw.w = l.write_stats();
+        lw.video = l.layer_kind() == LayerKind::Video;
+        lw.v = lw.video ? static_cast<const VideoLayer &>(l).second() : VideoSecond();
+        out->push_back(lw);
+    }
+    for (size_t i = 0; i < targets_.size(); i++)
+        if (targets_[i].composite) {
+            lw.target = (int)i;
+            lw.id = 0;
+            lw.kind = targets_[i].composite->kind();
+            lw.w = targets_[i].composite->write_stats();
+            lw.video = true;
+            lw.v = targets_[i].composite->second();
+            out->push_back(lw);
+        }
+}
+
+FlushSecond Compositor::flush_second(int target) const
+{
+    return target >= 0 && target < (int)targets_.size() ? targets_[target].second : FlushSecond();
+}
+
+void Compositor::next_second()
+{
+    for (auto &kv : layers_) {
+        kv.second.layer->clear_age_peak();
+        if (kv.second.layer->layer_kind() == LayerKind::Video)
+            static_cast<VideoLayer *>(kv.second.layer.get())->next_second();
+    }
+    for (Target &t : targets_) {
+        t.second = FlushSecond();
+        if (t.composite) {
+            t.composite->clear_age_peak();
+            t.composite->next_second();
+        }
+    }
 }
 
 std::vector<const Asset *> Compositor::assets() const

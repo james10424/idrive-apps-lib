@@ -290,6 +290,18 @@ int main()
     ok("async burst writes every line in order and leaves no fd open",
        l.size() == 41 && l[1].substr(26) == "burst 0" && l[40].substr(26) == "burst 39" &&
            open_fds() == fds && !fd_on(burst_path));
+    /* Emptied from outside (a tool truncates the file and removes .1):
+     * the next lines start the file again, nothing lost after. */
+    if (truncate(burst_path.c_str(), 0) != 0)
+        failures++;
+    unlink((burst_path + ".1").c_str());
+    log_info("after emptying");
+    log_info("and again");
+    cld::log_flush_file();
+    l = read_lines(burst_path);
+    ok("emptied from outside: the lines after it from the start of the file",
+       l.size() == 2 && l[0].substr(26) == "after emptying" && l[1].substr(26) == "and again" &&
+           file_size(burst_path) < 200);
     cld::log_to_file("", 0, "", "");
     unlink(burst_path.c_str());
 

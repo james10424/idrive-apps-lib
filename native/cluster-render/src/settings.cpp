@@ -269,7 +269,7 @@ void define_keys(cld::Config *cfg)
     cfg->define("slow_flush_ms", "150");
     cfg->define("status_path", "/run/cluster-render/status.txt");
     cfg->define("log_file", "/var/opt/cluster-render/log/cluster-render.log");
-    cfg->define("log_file_kb", "512");
+    cfg->define("log_file_kb", "4096");
     /* The shared Config's defaults are cluster-demo's (src/config.cpp). */
     std::string err;
     cfg->set_pair("socket_path=/dev/shm/cluster-render/render.sock", &err);

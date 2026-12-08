@@ -13,8 +13,10 @@
  * read-only or full file system loses the write silently, every
  * descriptor opened is closed, nothing is written when nothing changes;
  * the firmware and coding readers. The send queue read from /proc/net/tcp
- * and tcp6 tables, loopback and other states left out; the 30 s before a
- * removal and the minute's summary. */
+ * and tcp6 tables, loopback and other states left out; the last 60 s
+ * kept in a ring, dumped on an anomaly at most once a minute, a line a
+ * second with its layers, and the minute's summary; the detail ring
+ * merged with it in order, each line written once. */
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -26,6 +28,7 @@
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <vector>
 
 #include "../src/ceiling_memory.h"
 #include "../src/governor.h"
@@ -352,31 +355,185 @@ static void send_queue()
 static void trace()
 {
     LinkTrace t;
-    for (int i = 0; i < 40; i++) {
+    t.set_targets({"hud", "panel", "map"});
+    for (int i = 0; i < 70; i++) {
         LinkTrace::Second s;
+        s.end_ms = 1000 * (i + 1);
         s.kb = 4990 + (i % 3) * 10;
         s.holds = 15 + i % 6;
         s.flush_ms = 9 + i % 3;
-        s.queue_kb = i == 38 ? 415 : 170 + i;
-        s.peer = "160.48.199.97:30501";
+        s.queue_kb = i == 68 ? 415 : 170 + i;
+        s.set_peer("160.48.199.97:30501");
+        s.hb_sent = 1;
+        s.hb_replies = i < 60 ? 1 : 0;
+        s.hb_gap_ms = i < 60 ? 300 : (i - 59) * 1000;
+        LinkTrace::LayerSecond l;
+        l.target = 2;
+        l.id = 12;
+        l.kind = "video";
+        l.frames = 30;
+        l.whole = 2;
+        l.partial = 28;
+        l.rects = 140;
+        l.bytes = 4990 * 1024;
+        s.add_layer(l);
+        if (i == 69)
+            for (int k = 0; k < LinkTrace::kLayers + 2; k++) {
+                l.target = 0;
+                l.id = 100 + k;
+                l.kind = "image";
+                l.frames = 1;
+                l.whole = 1;
+                l.partial = l.rects = 0;
+                l.bytes = 100;
+                l.failed = k == 0;
+                s.add_layer(l);
+            }
         t.add(s);
     }
-    const std::string r = t.recent_text();
-    ok("on a removal: the last 30 s in one line, oldest first", r.find("upload: the 30 s before, oldest first: KB 5000 ") == 0 &&
-                                                                     r.find("; budget holds ") != std::string::npos &&
-                                                                     r.find("; offer to flush ms ") != std::string::npos);
-    ok("the send queue and its deepest peer", r.find("; send queue KB 180 ") != std::string::npos &&
-                                                  r.find(" 415 209 (deepest to 160.48.199.97:30501)") != std::string::npos);
+    ok("the ring keeps the last 60 s, oldest first", t.size() == 60 && t.at(0).end_ms == 11000 &&
+                                                         t.at(59).end_ms == 70000);
+    std::vector<std::string> lines;
+    LinkTrace::Second partial;
+    partial.end_ms = 70400;
+    partial.kb = 2000;
+    t.dump("target map lost: display service gone", 70400, &partial, &lines);
+    ok("a header naming it, a line a second, the one under way, an end",
+       lines.size() == 63 &&
+           lines[0] == "anomaly: target map lost: display service gone; the history of the last 60 s not yet "
+                       "written (61 lines) follows" &&
+           lines[62] == "anomaly: end of history");
+    std::printf("     %s\n     %s\n     %s\n", lines[1].c_str(), lines[60].c_str(), lines[61].c_str());
+    ok("a second: totals, queue, heartbeats and its layers",
+       lines[1] == "history -59.4 s: 5000 KB, 19 holds, flush 10 ms, queue 180 KB to 160.48.199.97:30501, heartbeats "
+                   "1 sent 1 replies, 300 ms since one; map video 12: 30 frames, 2 whole, 28 partial, 140 rects, "
+                   "4990 KB");
+    ok("replies stopping show", lines[59].find("1 sent 0 replies, 9000 ms since one") != std::string::npos);
+    ok("kLayers layers a second, the rest counted, a failed write said",
+       lines[60].find("; hud image 100: 1 frames, 1 whole, 0 partial, 0 rects, 1 KB, 1 failed; hud image 101") !=
+               std::string::npos &&
+           lines[60].find("hud image 105") == std::string::npos &&
+           lines[60].find("; 3 more layers") != std::string::npos);
+    ok("the second under way, nothing known left as -",
+       lines[61] == "history -0.0 s: 2000 KB, 0 holds, flush -, queue -, heartbeats - (under way)");
+    std::vector<std::string> again;
+    t.dump("dcsm: no heartbeat reply", 70500, &partial, &again);
+    ok("another anomaly with nothing new: its line alone",
+       again.size() == 1 && again[0] == "anomaly: dcsm: no heartbeat reply (its history went out with the one before)");
+    for (int i = 0; i < 3; i++) {
+        LinkTrace::Second s;
+        s.end_ms = 71000 + 1000 * i;
+        s.kb = 7 + i;
+        if (i == 0) {
+            LinkTrace::LayerSecond l;
+            l.target = 0;
+            l.id = 7;
+            l.kind = "video";
+            l.video = true;
+            l.frames = 18;
+            l.bytes = 130 * 1024;
+            l.v.in = 20;
+            l.v.exact = 3;
+            l.v.exact_rects = 12;
+            l.v.exact_bytes = 40 * 1024;
+            l.v.packed = 17;
+            l.v.packed_rects = 17;
+            l.v.packed_bytes = 90 * 1024;
+            l.v.settle = 1;
+            l.v.refine = 2;
+            l.v.flips = 4;
+            l.v.set_data = 25;
+            l.v.max_w = l.v.max_h = 64;
+            l.v.set_data_bytes = 130 * 1024;
+            s.add_layer(l);
+            s.flush[0].flushes = 20;
+            s.flush[0].max_us = 8200;
+            s.flush[0].bytes = 20 * 6600;
+        }
+        t.add(s);
+    }
+    again.clear();
+    t.dump("flush refused: map", 73100, nullptr, &again);
+    ok("the next writes only the seconds since",
+       again.size() == 5 && again[0].find("(3 lines) follows") != std::string::npos &&
+           again[1].find("history -2.1 s: 7 KB") == 0 && again[3].find("history -0.1 s: 9 KB") == 0);
+    std::printf("     %s\n", again[1].c_str());
+    ok("a video's second and its target's flushes",
+       again[1].find("; hud video 7: in 20, exact 3 (12 rects, 40 KB), packed 17 (17 rects, 90 KB), settle 1, "
+                     "refine 2, flips 4, setData 25 max 64x64 130 KB, 18 frames 130 KB; hud flush 20 max 9 ms 7 KB "
+                     "each") != std::string::npos);
     const std::string m = t.minute_text();
     ok("the minute's summary",
-       m.find("upload: in the last 40 s: 4999 KB/s on average, 5010 at most in a second, ") == 0 &&
+       m.find("upload: in the last 73 s: 4794 KB/s on average, 5010 at most in a second, ") == 0 &&
            m.find("send queue 415 KB at most (to 160.48.199.97:30501)") != std::string::npos);
     ok("then empty until something is written", t.minute_text().empty());
     LinkTrace::Second unread;
     unread.kb = 100;
     t.add(unread);
-    ok("a queue not read says so", t.minute_text().find("send queue not read") != std::string::npos &&
-                                       t.recent_text().find(" -") != std::string::npos);
+    ok("a queue not read says so", t.minute_text().find("send queue not read") != std::string::npos);
+    LinkTrace empty;
+    std::vector<std::string> none;
+    empty.dump("x", 5, nullptr, &none);
+    ok("nothing kept yet: the header and the end", none.size() == 2 && none[0].find("(0 lines)") != std::string::npos);
+}
+
+/* The detail ring: merged with the seconds in the order they came, each
+ * line written once, only the last 10 s, at most kDetail lines kept. */
+static void detail()
+{
+    LinkTrace t;
+    LinkTrace::Second s;
+    t.set_now(1000);
+    t.note("client 1: {\"op\":\"hello\",\"app\":\"miku\"}");
+    s.end_ms = 1000;
+    s.kb = 1;
+    t.add(s);
+    t.set_now(1500);
+    t.note("setData buf 3 level 0 %ux%u at %u,%u (%u B)", 64u, 64u, 128u, 0u, 16384u);
+    t.note("flush hud 7: 16384 B staged, 2.500 ms");
+    s.end_ms = 2000;
+    s.kb = 2;
+    t.add(s);
+    std::vector<std::string> l;
+    t.dump("target hud lost: KOMBI removal", 2100, nullptr, &l);
+    ok("detail and seconds merged in the order they came",
+       l.size() == 7 &&
+           l[0] == "anomaly: target hud lost: KOMBI removal; the history of the last 60 s not yet written (5 lines) "
+                   "follows" &&
+           l[1] == "detail -1.100 s: client 1: {\"op\":\"hello\",\"app\":\"miku\"}" && l[2].find("history -1.1 s: 1 KB") == 0 &&
+           l[3] == "detail -0.600 s: setData buf 3 level 0 64x64 at 128,0 (16384 B)" &&
+           l[4] == "detail -0.600 s: flush hud 7: 16384 B staged, 2.500 ms" && l[5].find("history -0.1 s: 2 KB") == 0 &&
+           l[6] == "anomaly: end of history");
+    t.set_now(2200);
+    t.note("show 4 on");
+    l.clear();
+    t.dump("dcsm: no heartbeat reply", 2300, nullptr, &l);
+    ok("the next dump: only the line since", l.size() == 3 && l[0].find("(1 lines) follows") != std::string::npos &&
+                                                l[1] == "detail -0.100 s: show 4 on");
+    l.clear();
+    t.dump("flush refused: hud", 2300, nullptr, &l);
+    ok("nothing new: the anomaly's line alone",
+       l.size() == 1 && l[0] == "anomaly: flush refused: hud (its history went out with the one before)");
+    t.set_now(3000);
+    t.note("show 5 off");
+    t.set_now(14000);
+    t.note("show 6 on");
+    s.end_ms = 14000;
+    t.add(s);
+    l.clear();
+    t.dump("x", 14000, nullptr, &l);
+    ok("detail older than 10 s left out, the seconds kept",
+       l.size() == 4 && l[1] == "detail -0.000 s: show 6 on" && l[2].find("history -0.0 s") == 0);
+    for (int i = 0; i < LinkTrace::kDetail + 500; i++)
+        t.note("uniform quad %d u_t %g", i, 0.5);
+    ok("at most kDetail lines kept", t.details() == (size_t)LinkTrace::kDetail);
+    std::string longer(200, 'x');
+    t.note("%s", longer.c_str());
+    l.clear();
+    t.dump("y", 14000, nullptr, &l);
+    ok("a dump of a full ring: kDetail lines, the newest last, each cut short",
+       l.size() == (size_t)LinkTrace::kDetail + 2 && l[1] == "detail -0.000 s: uniform quad 501 u_t 0.5" &&
+           l[LinkTrace::kDetail].size() == std::strlen("detail -0.000 s: ") + LinkTrace::kDetailChars - 1);
 }
 
 static void governor_level()
@@ -422,6 +579,7 @@ int main()
     readers();
     send_queue();
     trace();
+    detail();
     governor_level();
     std::string rm = "rm -rf " + dir;
     if (std::system(rm.c_str()) != 0)

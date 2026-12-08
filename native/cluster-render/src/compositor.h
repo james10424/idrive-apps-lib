@@ -165,6 +165,7 @@
 #ifndef CRS_COMPOSITOR_H
 #define CRS_COMPOSITOR_H
 
+#include <functional>
 #include <map>
 #include <memory>
 #include <string>
@@ -573,6 +574,26 @@ public:
     std::vector<const Layer *> layers() const;
     /* The sum of the target's layers' write_stats(). */
     WriteStats write_stats(int target) const;
+    /* The same layers one by one, into *out (cleared first): every layer
+     * of its own and each target's composite. */
+    struct LayerWrites {
+        int target = -1;
+        uint32_t id = 0;
+        const char *kind = "";
+        WriteStats w;
+        bool video = false;   /* a video or composite: v is its second */
+        VideoSecond v;
+    };
+    void layer_writes(std::vector<LayerWrites> *out) const;
+    /* The target's flushes since next_second() (link_trace.h). */
+    FlushSecond flush_second(int target) const;
+    /* The per-second counts start again: every layer's
+     * WriteStats::age_peak_ms, each video's second() and each target's
+     * flush_second(). */
+    void next_second();
+    /* Evidence a target's flush or write gives (a flush failed or slow, a
+     * write refused), the HUD share's too, before the governor gets it. */
+    std::function<void(Evidence, const std::string &detail, int64_t now_ms)> on_evidence;
     std::vector<const Asset *> assets() const;
     uint64_t owner_of(uint32_t id) const;
 
@@ -677,6 +698,8 @@ private:
         bool held_back = false;   /* the last render held a layer's write for the budget */
         uint64_t tag = 0;
         bool flush_failing = false;
+        FlushSecond second;   /* its flushes since next_second() */
+        uint64_t flush_bytes = 0;   /* what the layers staged for the next flush() */
         /* The fade (above): where it is, what the layers were last
          * given and when, and while fading out, the layers drawn when the
          * target was last wanted. */

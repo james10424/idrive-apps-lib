@@ -53,7 +53,7 @@ struct LogFileCalls {
 };
 extern LogFileCalls log_file_calls;
 
-/* log_file_kb in bytes: 16 to 16384 KB, otherwise (with a warning) 512 KB,
+/* log_file_kb in bytes: 16 to 16384 KB, otherwise (with a warning) 4096 KB,
  * so a log setting never stops a service. */
 size_t log_file_cap(long kb);
 

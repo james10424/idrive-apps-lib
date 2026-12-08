@@ -464,6 +464,21 @@ static void packed_motion()
        g->shown.quads[v.atlas_quad].visible && !g->shown.quads[v.block_quad].visible && v.atlas->px == rounded(b));
     const std::string s = vl->stats();
     ok("counted: one packed write, one return to exact", s.find("1 packed, 1 back to exact") != std::string::npos);
+    const VideoSecond &sec = vl->second();
+    std::printf("     %s\n", video_text(sec).c_str());
+    ok("its second for the log: 2 in, exact and packed writes, the refine and both flips, setData sized",
+       sec.in == 2 && sec.exact >= 2 && sec.packed == 1 && sec.packed_rects == 1 &&
+           sec.packed_bytes == crk::block_bytes(W, H) && sec.refine == 1 && sec.flips == 2 &&
+           sec.set_data >= 3 && sec.max_w == W && sec.set_data_failed == 0 &&
+           sec.set_data_bytes >= sec.exact_bytes + sec.packed_bytes);
+    std::vector<Compositor::LayerWrites> lw;
+    r.comp->layer_writes(&lw);
+    const FlushSecond fs = r.comp->flush_second(r.map);
+    ok("the compositor gives it, and the target's flushes", lw.size() == 1 && lw[0].video && lw[0].v.in == 2 &&
+                                                                 fs.flushes >= 3 && fs.max_us >= 0 && fs.bytes > 0);
+    r.comp->next_second();
+    ok("next_second() starts them again",
+       vl->second().in == 0 && vl->second().set_data == 0 && r.comp->flush_second(r.map).flushes == 0);
 }
 
 /* The bytes a layer's write of b after a (its first) flushes: a video layer

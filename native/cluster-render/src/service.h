@@ -12,7 +12,9 @@
  *   6. changed states go to the clients, and to the status file when its
  *      text changed (looked at once a second); once a second the upload is
  *      sampled (link_trace.h) and the
- *      remembered ceiling kept (ceiling_memory.h); once a minute the
+ *      remembered ceiling kept (ceiling_memory.h); on an anomaly (anomaly())
+ *      the samples of the last 60 s no earlier anomaly wrote go to the
+ *      log; once a minute the
  *      upload's summary and each shown target's layers' writes since its
  *      last such line, and whether it is rendered, go to the log. */
 #ifndef CRS_SERVICE_H
@@ -65,6 +67,7 @@ struct ServiceConfig {
 class Service {
 public:
     Service(Gpu *gpu, Port *port, const ServiceConfig &cfg);
+    ~Service();
     bool start(std::string *err);
 
     SlotManager &slots() { return slots_; }
@@ -90,6 +93,21 @@ public:
      * what a session freed does not stay resident while the service idles. */
     std::function<void()> release_memory;
     static const int64_t kTrimMs = 10000;
+
+    /* The heartbeats to the display since it was last available. Unset:
+     * not known (the lines say "-"). */
+    struct Heartbeats {
+        uint64_t sent = 0, replies = 0;
+        int64_t since_reply_ms = -1;   /* -1: no reply yet */
+    };
+    std::function<Heartbeats()> heartbeats;
+    /* Something went wrong on the link (a target lost, heartbeat replies
+     * stopped, a write or flush refused or failed): at once, the seconds of
+     * the last 60 s no earlier anomaly wrote go to the log between a line
+     * naming why and "anomaly: end of history" (LinkTrace::dump). The
+     * service calls it itself for what it sees; the unit for what its
+     * Dcsm2 link reports. */
+    void anomaly(const std::string &why, int64_t now_ms);
 
 private:
     bool requested_ = false;   /* a target was requested at the last turn */
@@ -123,6 +141,13 @@ private:
     LinkTrace trace_;
     int64_t second_ms_ = -1;
     WriteStats written_;   /* every target's, at the last sample */
+    /* Each layer's at the last sample, and this sample's (kept to save
+     * allocating them each second). */
+    std::vector<Compositor::LayerWrites> layers_then_, layers_now_;
+    Heartbeats beats_;     /* at the last sample */
+    /* The second since the last sample, into *s; with commit, the next
+     * second counts from here. */
+    void measure(int64_t now_ms, bool commit, LinkTrace::Second *s);
     void sample(int64_t now_ms);
 };
 

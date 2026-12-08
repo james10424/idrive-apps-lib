@@ -3,6 +3,7 @@
 #include "server.h"
 
 #include "curves.h"
+#include "link_trace.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -915,6 +916,7 @@ void Server::on_json(Client &c, const std::string &body, int64_t now_ms)
         return;
     }
     const std::string op = str(j, "op");
+    call_note("client %llu: %.70s", (unsigned long long)c.id, body.c_str());
     if (op != "status")
         status_gen_++;
     if (op == "hello") {
@@ -1835,6 +1837,8 @@ void Server::on_frame(Client &c, const char *body, size_t n, int64_t now_ms)
         error(c, "frame", 0, "malformed frame");
         return;
     }
+    call_note("client %llu: frame ref %u, %zu rects, %llu B", (unsigned long long)c.id, (unsigned)h.ref, h.rects.size(),
+              (unsigned long long)h.pixel_bytes);
     auto it = c.refs.find(h.ref);
     Layer *l = it == c.refs.end() ? nullptr : comp_->layer(c.id, it->second);
     auto ai = c.assets.find(h.ref);

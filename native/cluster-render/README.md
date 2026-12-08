@@ -189,11 +189,30 @@ within one budget (`src/governor.h`, `kit/upload_pacer.h`):
 - **What the log keeps.** One `INCIDENT` line each time a shown target is
   lost (why, the cap and ceiling, how long it was shown) and when it is
   back (put back after a lock, asked for in full, or shown again by the
-  cluster). On a removal, the 30 s before it second by second: KB written,
-  budget holds, offer-to-flush time and the deepest TCP send queue on the
-  head unit with its peer; once a minute, a summary of the same. In the car
-  logs none of these rose reliably before a removal, so none steers the
-  cap.
+  cluster). Two rings of fixed size are kept in memory
+  (`src/link_trace.h`). The history: the last 60 s second by second, with
+  KB written, budget holds, the longest offer-to-flush time, the deepest
+  TCP send queue on the head unit with its peer, heartbeats sent and
+  replies and the time since the last reply, each target's flushes (how
+  many, the longest, bytes each), and for each layer that wrote its
+  frames, whole and partial updates, rects and KB; a video layer also
+  gives frames in, exact and packed writes (rects, KB), settle, refine and
+  forced writes, budget holds, flips between the packed quad and the
+  atlas, and its setData calls (how many, the largest, KB). The detail:
+  every call to RAMSES of the last 10 s (setData, show, uniforms with
+  their values, texture binds, scene flushes with bytes and time) and
+  every client request, one line each, at most 3000. On an anomaly both
+  go to the log at once, merged in the order they came, between a line
+  `anomaly: <why>; the history of the last 60 s not yet written (N lines)
+  follows` and `anomaly: end of history`, the second under way last. Each
+  line goes out once at most: a dump writes only what no earlier one
+  wrote, and with nothing new it is the one line `anomaly: <why> (its
+  history went out with the one before)`. An anomaly is a shown target
+  lost (every cause: a removal, the display service gone, a slot locked
+  ...), a scene removed, heartbeat replies stopping (`dcsm: no heartbeat
+  reply`), and a flush or a write refused or failed. Once a minute, a
+  summary of the upload. In the car logs none of these rose reliably
+  before a removal, so none steers the cap.
 - Within the cap the top layers write first. A video frame whose exact
   write the budget cannot cover goes as packed 4x4 blocks (with
   `pan_blocks`), the exact picture follows when the budget allows, and only

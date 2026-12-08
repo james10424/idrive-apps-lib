@@ -425,6 +425,7 @@ Stage ImageLayer::stage(int64_t now_ms)
     }
     const std::vector<crk::PixelRect> all{crk::PixelRect{0, 0, w_, h_}};
     bool written = true;
+    staged_rects_ = whole_ ? 0 : dirty_.size();
     staged_ = crk::write_rects(
         px_.data(), w_, 4, whole_ ? all : dirty_, &scratch_,
         [this](const uint8_t *px, const crk::PixelRect &r) { return g_->write(buf_, r.x, r.y, r.w, r.h, px); },
@@ -443,6 +444,8 @@ void ImageLayer::committed(bool ok, int64_t now_ms)
     if (ok) {
         writes_++;
         bytes_ += staged_;
+        (staged_rects_ ? partial_writes_ : whole_writes_)++;
+        rects_ += staged_rects_;
         written_ = written_ || staged_ > 0;
         whole_ = false;
         /* The write carried every change waiting: the buffer is px_. */
@@ -581,6 +584,9 @@ WriteStats ImageLayer::write_stats() const
     w.bytes = bytes_;
     w.failed = failed_;
     w.holds = held_budget_;
+    w.whole = whole_writes_;
+    w.partial = partial_writes_;
+    w.rects = rects_;
     return w;
 }
 

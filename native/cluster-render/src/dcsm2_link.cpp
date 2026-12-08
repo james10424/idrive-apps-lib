@@ -162,13 +162,17 @@ bool Dcsm2Link::start(const Options &o, std::string *err)
                           "%u replies); heartbeats go fire and forget until Dcsm2 is next available",
                      r.messageType, r.returnCode, s.sent, s.replies);
             break;
-        case dcsm::HeartbeatReport::kSilent:
+        case dcsm::HeartbeatReport::kSilent: {
             if (s.replies == 0)
                 push_log('E', "dcsm: no heartbeat reply yet (%u sent)", s.sent);
             else
                 push_log('E', "dcsm: no heartbeat reply for %lld ms (%u sent, %u replies)", (long long)s.sinceReplyMs,
                          s.sent, s.replies);
+            Event e(Event::Anomaly);
+            e.text = s.replies == 0 ? "dcsm: no heartbeat reply yet" : "dcsm: no heartbeat reply";
+            push(e);
             break;
+        }
         }
     };
 
@@ -211,8 +215,24 @@ void Dcsm2Link::drain(Dcsm2Port *port, int64_t now_ms)
         case Event::Undecoded: port->on_undecoded(e.method, e.status, e.text, now_ms); break;
         case Event::Subscription: port->on_subscription(e.method, (uint16_t)e.status, now_ms); break;
         case Event::Log: cld::log(e.level, "%s", e.text.c_str()); break;
+        case Event::Anomaly:
+            if (on_anomaly)
+                on_anomaly(e.text, now_ms);
+            break;
         }
     }
+}
+
+void Dcsm2Link::heartbeats(uint64_t *sent, uint64_t *replies, int64_t *since_reply_ms) const
+{
+    *sent = *replies = 0;
+    *since_reply_ms = -1;
+    if (!client_)
+        return;
+    const dcsm::HeartbeatStats s = client_->heartbeatStats();
+    *sent = s.sent;
+    *replies = s.replies;
+    *since_reply_ms = s.sinceReplyMs;
 }
 
 void Dcsm2Link::fetch(uint64_t scene) { client_->fetch({scene, 0}); }
