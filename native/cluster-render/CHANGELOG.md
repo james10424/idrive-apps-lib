@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+On an anomaly (a target lost, the display service's heartbeat replies stopping, a refused flush or write, a scene removed) the log gets the last 60 s, a line a second of what was written to the cluster, and every RAMSES call and app request of the last 10 s; the log can grow to 4 MB.
+
 ## 0.8.19
 
 Build checks guard against timed-wait clock mismatches on iDrive 7.
