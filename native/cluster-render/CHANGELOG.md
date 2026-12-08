@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.8.21
+
 Live video on the HUD or cluster no longer stays sheared (diagonal bands, a green strip) when a compressed texture goes up after it: its texture is made again a second later.
 
 ## 0.8.20
