@@ -45,7 +45,9 @@ The Store installs it with the app `robertn_waze_cluster`; it requires
 `cluster-render` and `mgu-deploy` (`component.json`, `"requires"`).
 
 **Install.** The deploy tool runs `patchd.js activate` as root. On a car
-coded `KI_KOMBI_VARIANT` 7, or whose coding cannot be read (planned as 7),
+coded `KI_KOMBI_VARIANT` 7 (`high_4_1`, as the firmware's
+`/run/variant/kombi` names it), or whose coding cannot be read (planned as
+7),
 with any carplay build whose edit sites the
 patcher finds and verifies, it plans the patch in memory and arms
 CarPlay's next start, on trial until it has run healthy on that car (see
@@ -94,13 +96,15 @@ on SIGTERM, which restarts the head unit.
 
 **Boot recovery.** If a patch keeps the head unit restarting, the boot step
 stops arming CarPlay's patch in memory (and restores the original aapd)
-before CarPlay (or aapd) starts: after one failed start for a patch not yet
-proven on that car, after two for a proven one. CarPlay comes back without
+before CarPlay (or aapd) starts: after three failed starts for a patch not
+yet proven on that car, after five for a proven one, or, where the head unit
+stays up, at CarPlay's first crash in one start for a patch not yet proven,
+its second for a proven one. CarPlay comes back without
 the map, its Status reads `Removed — head
 unit kept restarting`, and its Patch button applies the patch again
-(PATCH.md "Boot recovery"). A start that ended with no shutdown record,
-after which the head unit was off 3 minutes or more, counts as one that
-ended in order; a crash in it, or a quick restart after it, still counts.
+(PATCH.md "Boot recovery"). A start in which CarPlay ran a healthy minute
+counts as one that ended in order, with or without a shutdown record,
+unless a crash restarted the head unit; so do the Store's restarts.
 Android Auto's patch is removed at the first crash of the patched aapd,
 and aapd is started again after every end, so Android Auto comes back
 without the cluster map; the patch stays off until
@@ -128,7 +132,7 @@ decodes whether or not the map is shown, since the phone sends a keyframe
 only when its stream starts: a render that missed the start shows nothing
 until the phone reconnects. While cluster-render reports the map's target
 parked, waiting or unavailable (the cluster shows other content in the slot,
-the slot is locked, the HUD gives way to BMW's lists), or its host hides it,
+the slot is locked, the HUD gives way to BMW's lists and pop-ups), or its host hides it,
 one picture a second is made and none is sent; the newest goes the moment
 the map is seen again, and is the first one the cluster writes (cluster-
 render's `fresh_ms`) unless the cluster's target cannot wait for it (tiles
@@ -139,13 +143,97 @@ take `fresh_ms`, only a map its host hides counts as not seen.
 the cluster is hidden (cluster-render README, "Guide hold"). The app's
 **Hide BMW's turn box** checkbox turns that off and on at once.
 
+**Turn card.** The next manoeuvre (an arrow, the distance and the road),
+the arrival time and the time left as an image layer over the cluster map
+(`src/turn_card.h`): at the top of the map, on two lines (the default);
+below the phone's position arrow and the street name it writes there,
+compact (all on one line); or none. It shows and hides with the map, on
+the map slot only (not while hosted, not on the HUD). The app's **Turn
+card** sets where, kept in `turn_card_state_file`. Where the carplay
+build allows it, CarPlay's patch asks the phone for the map alone, so the phone draws no turn card or arrival
+time of its own there, and centres its car arrow in a narrow safe area
+down the middle of the map, where every navigation app then puts it
+(PATCH.md, Edit 4 "Safe area" and Edit 6). The arrows follow BMW's own: a
+heavy white way to go, the roads not taken (a fork's other branch, the
+motorway left, a roundabout's ring) grey. The text is antialiased Roboto drawn ahead of time
+(`src/card_font.h`, `tools/card_font.py`; Apache License 2.0,
+`LICENSES/Apache-2.0.txt`), with Latin, Greek and Cyrillic letters. A road
+name in another script takes its letters from that script's pack in
+`fonts/`, drawn ahead of time from Noto (`src/card_pack.h`; SIL Open Font
+License 1.1, `LICENSES/OFL-1.1.txt`):
+
+| Pack | Letters | Size |
+|---|---|---|
+| `card-ko.font` | Korean: KS X 1001's 2,350 Hangul syllables | 345 KB |
+| `card-ja.font` | Japanese: kana and JIS X 0208's 6,355 kanji | 1.1 MB |
+| `card-zh-hans.font` | Simplified Chinese: GB 2312's 6,763 hanzi | 1.1 MB |
+| `card-zh-hant.font` | Traditional Chinese: Big5's 5,401 level 1 hanzi | 920 KB |
+| `card-he.font` | Hebrew | 2 KB |
+| `card-ar.font` | Arabic, Persian and Urdu letters | 19 KB |
+| `card-th.font` | Thai | 5 KB |
+| `card-ka.font`, `card-hy.font` | Georgian, Armenian | 4 KB, 6 KB |
+
+A pack is mapped, read-only, the first time a road name has a letter of
+its script, and only the parts of it drawn are read from the file; road
+names in Latin, Greek and Cyrillic open none. A line's CJK letters come
+from the Japanese pack where it has kana, otherwise from the first pack,
+in the order of the region the last line that told one apart was in,
+Simplified then Traditional Chinese then Japanese, that has them all.
+Arabic letters are joined, a Hebrew or Arabic line is shown right to left
+with its numbers left to right, and Thai tone marks over a vowel are
+raised. Scripts that need a shaping engine (Devanagari and the other Indic
+scripts, Khmer, Myanmar, Lao) are not drawn. A letter none of the fonts
+has is a `?`, and a line that does not fit ends in an ellipsis.
+`make build/host/turn_card_preview` writes every kind of card as one
+picture, `scripts` the road names in each pack's script.
+
+What it shows is the BMW navigation's next manoeuvre as the cluster's route
+box has it, CarPlay's guidance included (`guidance = 1`): the tool reads
+GuidanceEventList (SOME/IP 0xFB1B, event 0x8002) as uid 5000, the way the
+HMI does, and only reads (`src/guidance_link.h`, `src/route_box.h`). Each
+of its events is a kind (a turn, a fork, a roundabout, the destination, an
+empty slot) and a direction: a turn's straight on, left, slight, sharp,
+right or U-turn, a fork's keep left or right, a roundabout's exit (its angle
+and number), the destination's side. Distances come in metres or
+kilometres. A kind not seen on a drive yet (a ferry, a motorway entry) gets
+a plain mark, with the distance and road still shown, and the log names its
+number once, never the road. The box empties now and then while the
+navigation guides (a route's start, a recalculation); the tool also reads
+whether it guides (Guidance 0xFB1A: guidanceState, event 0x8002, for BMW's
+own route, and guidingProvider, event 0x8015, for CarPlay's or Android
+Auto's), and while it does the card keeps an instruction with no distance
+(the way out) through those spells and one with a distance for 2.5 s
+(`src/guided_card.h`). The arrival time, `HH:MM` in bold, over the time
+left (`12 min`, `1 h 05`) in a segment of its own after a thin divider at
+the card's right end (on the compact card the time left only where the
+road still fits), is the destination's as the navigation has it
+(Guidance's finalDestinationInfo, event 0x8005, `src/arrival.h`). Nothing
+in it says whether its hour is the car's (CarPlay's is UTC until the phone
+sends its time zone), so the card checks each payload, as it comes, against
+the car's own clock (KombiIF's statusShowTimeDate) plus the time left, and
+keeps the outcome until the next one: within 2 min, it shows
+it; off by a time zone's whole quarter hours, it shows the car's clock plus
+the time left; otherwise, or while the car's clock is not known, no
+segment. The log has the event's length and the 26 bytes the card reads, in
+hex (not the destination's position after them), and each change of the
+check's outcome. The tool loads the unit's libvsomeip3 at run time, once
+the card is on, so it starts on head-unit software without vsomeip 3 too.
+Without a saved choice the card is at the top over CarPlay's map and off
+over Android Auto's, which draws a turn card of its own: the map is the
+phone's whose guidance the navigation shows (guidingProvider), or while
+none does, Android Auto's while its stream is 1280x720 and CarPlay's
+alternate screen is not connected. While the app sends a
+manoeuvre (its **Show an example**), the card shows the app's until the
+app sends `none`, or for 12 s at most (`src/card_choice.h`): the app's own
+end does not come while its page is in the background.
+
 **Where the map shows.** The app's **Show on** sets the cluster, the HUD,
 both or neither (**Off**), at once. On the HUD the frames are scaled on the
 head unit to the size shown (**Size**, 30 % to 85 % of the HUD's width, or
 Standard, about 57 %), moved by **Position**, the corners rounded and a
 night map's background made black, which the HUD shows as nothing. With
 both, the HUD gets up to half the upload budget, only what it uses. The
-HUD map steps aside while BMW's HUD lists show (never for route guidance),
+HUD map steps aside while BMW's HUD lists and pop-ups show (never for route guidance),
 unless **Keep HUD map over BMW's pop-ups** is ticked. **Own settings for
 this driver** gives the driver profile in use its own copy of these
 settings.
@@ -283,6 +371,13 @@ default) and prints its path. The archive holds both tools' logs, the kept
 journal, patchd's CarPlay and DLT lines and the DLT capture's own log
 (`patchd-logs.json`), the status files, the patchers' state and the head
 unit's restart records.
+`kombi-net.txt` shows the head unit's link to the cluster (KOMBI), whose
+display service the map needs, as it is when you press Save logs:
+strongSwan's IPsec associations (`ipsec statusall`) and journal, the
+kernel's IPsec counters, the head unit's sockets to the cluster, vsomeipd's
+lines about services coming and going, and a ping of the cluster. Each
+command only reads and is stopped after 5 s; SPIs, long hex runs and hex
+dumps are left out. The cluster's fault codes are not read.
 `incidents.txt` lists the tools' `INCIDENT` lines (each time the map was
 lost), the boots and the time of the export, oldest first. Every file is
 scrubbed before it goes in: VINs, MAC addresses, IP addresses outside the
@@ -318,15 +413,15 @@ sources are left out.
 
 ### Processes
 
-Each Node process costs the head unit about 10 MB of RAM, so the tool runs
-as few as it safely can:
+Each Node process costs the head unit tens of MB of RAM, so the tool runs
+as few as it safely can, and native code where it can:
 
 | Service | Runs | As |
 |---|---|---|
 | `waze-on-cluster` | the render (C++) | `hmi_5000` |
 | `waze-on-cluster-patchd` | the patches and settings (`patchd.js`) and the DLT capture (`dlt_capture.js`) | root |
-| `waze-on-cluster-recovery` | boot recovery's watcher (`recovery.js`) | root |
-| `waze-on-cluster-journal` | the journal keeper (`journal_keep.js`), from 10 s after boot | dynamic user |
+| `waze-on-cluster-recovery` | boot recovery's watcher (`woc-recovery`, Rust; `recovery.js` for each start's boot decision) | root |
+| `waze-on-cluster-journal` | the journal keeper (`woc-journal`, Rust), from 10 s after boot | dynamic user |
 | `waze-on-cluster-logs`, `-logs-fw` | Save logs, only while the Logs page needs them | dynamic user, root |
 
 The DLT capture runs inside patchd: both run as root, and a failure of the
@@ -376,7 +471,7 @@ It remounts `/` read-write only for the write.
 make test                         # host tests
 make test-preload                 # libwocpatch.so against a test program, with the unit's toolchain in Docker
 make test-x86                     # the C++ tests with the unit's toolchain in Docker (SSE2 paths)
-make target                       # build/target/waze-on-cluster in Docker, imports checked
+make target                       # build/target/waze-on-cluster and woc-aa-relays in Docker, imports checked
 make test-firmware ROOTFS=<dir>   # DLT capture against the unit's own dlt-daemon in Docker
 ```
 

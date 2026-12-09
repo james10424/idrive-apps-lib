@@ -191,9 +191,9 @@ void define_keys(cld::Config *cfg)
     cfg->define("hud_linger_ms", "3000");
     cfg->define("hud_take_over_stock", "0");
     /* the stock pop-up slots each target gives way to, and how long after */
-    cfg->define("map_yield_slots", "");
+    cfg->define("map_yield_slots", "0x111");
     cfg->define("panel_yield_slots", "");
-    cfg->define("hud_yield_slots", "0x322");
+    cfg->define("hud_yield_slots", "0x321,0x322");
     cfg->define("map_yield_ms", "1500");
     cfg->define("panel_yield_ms", "1500");
     cfg->define("hud_yield_ms", "1500");
@@ -267,6 +267,12 @@ void define_keys(cld::Config *cfg)
     cfg->define("upload_burst_ms", "250");
     cfg->define("pixel_mib", "32");
     cfg->define("slow_flush_ms", "150");
+    cfg->define("shader_pace_ms", "125");
+    cfg->define("shader_burst", "16");
+    cfg->define("loss_guard_window_ms", "10000");
+    cfg->define("loss_guard_strikes", "2");
+    cfg->define("loss_guard_span_ms", "600000");
+    cfg->define("loss_guard_ignition_ms", "120000");
     cfg->define("status_path", "/run/cluster-render/status.txt");
     cfg->define("log_file", "/var/opt/cluster-render/log/cluster-render.log");
     cfg->define("log_file_kb", "4096");
@@ -274,6 +280,8 @@ void define_keys(cld::Config *cfg)
     std::string err;
     cfg->set_pair("socket_path=/dev/shm/cluster-render/render.sock", &err);
     cfg->set_pair("local_conf=/var/opt/cluster-render/cluster-render.local.conf", &err);
+    /* The HUD's slot found from the slot table (holds.h hud_auto). */
+    cfg->set_pair("hud_slot=auto", &err);
 }
 
 bool load_targets(const cld::Config &cfg, int generation, std::vector<TargetSpec> *out, std::string *err)
@@ -301,6 +309,9 @@ bool load_targets(const cld::Config &cfg, int generation, std::vector<TargetSpec
                    " and " + p + "scene_id must be set";
             return false;
         }
+        /* hud_slot = auto: the standard HUD's slot, the F Series HUD's its
+         * alternate (hud_auto, below). */
+        const bool hud_auto_slot = generation == 7 && name == "hud" && cfg.str((p + slot).c_str()) == "auto";
         t.slot = std::strtoull(cfg.str((p + slot).c_str()).c_str(), nullptr, 0);
         t.scene_id = std::strtoull(cfg.str((p + "scene_id").c_str()).c_str(), nullptr, 0);
         t.linger_ms = (int)cfg.num((p + "linger_ms").c_str());
@@ -333,6 +344,8 @@ bool load_targets(const cld::Config &cfg, int generation, std::vector<TargetSpec
             *err = "target " + name + ": " + p + "linger_ms must be from 0 to 600000";
             return false;
         }
+        if (hud_auto_slot)
+            hud_auto(&t);
         std::string why;
         if (generation == 7 && name == "hud" && !hud_rules(&t, &why)) {
             log_warn("target hud left out: %s", why.c_str());

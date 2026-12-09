@@ -96,6 +96,13 @@ namespace woc {
 /* The HUD map's widest size, % of the HUD's width: wider is cut off at its
  * edges. A larger hud_width_pct is held to it. */
 const unsigned kHudMaxPct = 85;
+/* The F Series HUD's scene (cluster-render's hud target in slot 0x373), and
+ * the HUD map's default width there, % of the HUD's width: about the share
+ * the kit's fitted box takes of the 800x480 HUD, so it sits inside what the
+ * windshield shows with room to move. Every other HUD size takes the kit's
+ * fitted box. */
+const uint32_t kFSeriesHudWidth = 480, kFSeriesHudHeight = 240;
+const unsigned kHudStandardPct = 57;
 
 struct FeedConfig {
     std::string socket = "/dev/shm/cluster-render/render.sock";
@@ -105,7 +112,7 @@ struct FeedConfig {
     bool guide_hold = true;   /* the layer's guide_hold: BMW's turn box hidden while the map shows */
     /* On the HUD: the map's width in percent of the HUD's (its height follows
      * the picture's shape, at most the HUD's), centred. 0: the kit's fitted
-     * box (about 57 %). */
+     * box (about 57 %), or kHudStandardPct on the F Series HUD. */
     unsigned hud_width_pct = 0;
     /* On the HUD: the map moved from its centred place, in the HUD scene's
      * pixels (+x right, +y down), held inside the HUD's scene. */
@@ -194,6 +201,16 @@ public:
 
     /* The layer's guide_hold from now on. */
     void set_guide_hold(bool hold);
+    /* The turn card (turn_card.h) drawn over the map from now on: w x h of
+     * RGBA at x, y of the map's picture; rgba null: none. It has a layer
+     * only while the map is shown and its video live (not stalled, before
+     * its first frame or refused), on a cluster target of the feed's own
+     * where the picture is shown at its size (not hosted, not scaled, not
+     * the HUD); that layer never asks for or holds the slot or BMW's turn
+     * box. Pixels that differ from the last card's go as one rectangle. */
+    void set_card(const std::vector<uint8_t> *rgba, unsigned w, unsigned h, int x, int y);
+    /* The card has a layer (for the tests and the status). */
+    bool card_drawn() const { return card_layer_ != 0; }
     const std::string &target() const { return cfg_.target; }
     /* The HUD map's size (FeedConfig::hud_width_pct), applied at once to a
      * map on the HUD. */
@@ -314,6 +331,9 @@ private:
     /* Unseen: a repeat when one is due, so the layer never stalls. */
     void keep_layer(int64_t now_ms);
     int64_t keep_every_ms() const;
+    /* The card's layer made, moved, shown, hidden or dropped to match the
+     * card set and the map's layer. */
+    void sync_card();
 
     FeedConfig cfg_;
     cr::Client client_;
@@ -328,6 +348,13 @@ private:
     void remake_layer();
     uint32_t layer_ = 0;
     cr::LayerOptions lo_;   /* the layer's options as last sent */
+    /* the turn card as set, its layer (0: none) and its options as last sent */
+    std::vector<uint8_t> card_px_;
+    unsigned card_w_ = 0, card_h_ = 0;
+    int card_x_ = 0, card_y_ = 0;
+    bool card_refused_ = false;   /* the renderer refused its layer: none until the card is set again */
+    uint32_t card_layer_ = 0;
+    cr::LayerOptions card_lo_;
     bool show_due_ = false;   /* visible once the frame waiting has gone */
     /* The newest frame, while held_new_; on a layer that scales, once there
      * is one, unless another feed or the worker has it. */
@@ -369,6 +396,9 @@ private:
     int64_t kept_ms_ = 0;                  /* unseen: when it went unseen or the last repeat went */
     bool picture_coming_ = false;
     bool layer_fresh_ = false;             /* the layer was made with fresh_ms (made again when that changes) */
+    /* The target's size in the hello the layer was made with (made again
+     * when a later hello has another: the HUD found to be the F Series one). */
+    uint32_t made_w_ = 0, made_h_ = 0;
     uint64_t await_id_ = 0;                /* awaiting: the picture at hand's id */
     int64_t await_until_ms_ = -1;
 };

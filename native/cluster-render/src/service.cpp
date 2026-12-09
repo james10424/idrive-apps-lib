@@ -51,6 +51,12 @@ Service::Service(Gpu *gpu, Port *port, const ServiceConfig &cfg) : cfg_(cfg), sl
         names.push_back(t.name);
     trace_.set_targets(names);
     set_call_trace(&trace_);
+    /* the display service gone with a target shown: the anomaly history (a target's loss dumps it too; each line
+     * goes out once) */
+    slots_.on_display_gone = [this](int64_t now_ms) { anomaly("display service gone with a target shown", now_ms); };
+    /* A target moved to its alternate slot and size (the F Series HUD): its
+     * clients connect again, with that size in their hello. */
+    slots_.on_retarget = [this](int target, int64_t) { server_->close_clients_on(target); };
     slots_.budget_text = [gov]() {
         return "cap " + std::to_string((unsigned long long)(gov->cap() / 1024)) + " ceiling " +
                std::to_string((unsigned long long)(gov->ceiling() / 1024));
@@ -60,6 +66,24 @@ Service::Service(Gpu *gpu, Port *port, const ServiceConfig &cfg) : cfg_(cfg), sl
     server_->ceiling_text = [memory]() { return memory->status_text(); };
     server_->set_scene_files(cfg_.scene_files);
     server_->set_drop_ins(cfg_.drop_ins);
+    server_->set_loss_guard(cfg_.loss_guard);
+    Server *server = server_.get();
+    comp_->set_shader_pace_ms(cfg_.shader_pace_ms, cfg_.shader_burst);
+    /* The display service gone, its display compiles every shader again:
+     * the scenes go too, so each is published again with its new shaders
+     * paced. */
+    Compositor *comp = comp_.get();
+    SlotManager *slots = &slots_;
+    comp_->on_admitted = [server](uint64_t owner, int target, int64_t now_ms) {
+        server->admitted(owner, target, now_ms);
+    };
+    slots_.on_display = [server, comp, slots](bool up, int64_t now_ms) {
+        server->on_display(up, now_ms);
+        if (!up && comp->paces_shaders()) {
+            comp->forget_shaders();
+            slots->unpublish_all();
+        }
+    };
 #ifdef __GLIBC__
     release_memory = [] { malloc_trim(0); };
 #endif
@@ -103,7 +127,7 @@ int Service::timeout_ms(int64_t now_ms) const
     int64_t t = active ? 1000 / std::max(1, cfg_.fps) : at_rest() ? kRestMs : 250;
     if (released_ms_ >= 0)
         t = std::min(t, std::max<int64_t>(1, released_ms_ + kTrimMs - now_ms));
-    for (int64_t w : {comp_->wake_in_ms(now_ms), slots_.wake_in_ms(now_ms)})
+    for (int64_t w : {comp_->wake_in_ms(now_ms), slots_.wake_in_ms(now_ms), server_->wake_in_ms(now_ms)})
         if (w > 0 && w < t)
             t = w;
     return (int)t;
@@ -116,6 +140,7 @@ void Service::after_poll(const std::vector<pollfd> &fds, size_t first, int64_t n
     comp_->arrange(now_ms);
     slots_.follow(now_ms);
     slots_.tick(now_ms);
+    server_->tick(now_ms);
     comp_->render(now_ms);
     server_->report(now_ms);
     if (second_ms_ < 0)
@@ -337,6 +362,7 @@ void Service::shutdown(int64_t now_ms)
 {
     for (size_t i = 0; i < slots_.targets().size(); i++)
         slots_.want((int)i, false, false);
+    slots_.end_alts("the service stops");
     /* Lingering targets are released at once: past every linger. */
     slots_.tick(now_ms);
     slots_.tick(now_ms + 3600 * 1000);

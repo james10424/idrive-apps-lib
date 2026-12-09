@@ -28,14 +28,16 @@
  *                  knows F's URL too
  *   H 0.10.4-0.10.12 G, writing F's URL again, and the ShowUI URL edit;
  *                  0.10.6 writes the safe area 476x306 at 306,72, every
- *                  other release and this version's plan 504x368 at 286,72
+ *                  other release 504x368 at 286,72, and this version's
+ *                  plan 8x368 at 534,72
  *   I 0.11.0-      as this version: the patch planned in memory, carplay
  *                  stock on disk; an earlier patch in the file put back
  * Groups A-D know four edits, E-G five, H, I and this version six. E and F
  * write and know the map URL (`maps:/car/instrumentcluster/map`) only, G
  * writes the URL with `?showETA=yes` and restores either, H writes the map
  * URL and the ShowUI URL, and H, I and this version restore either form of
- * the map URL. Only H, I and this version know the ShowUI URL edit. The app's
+ * the map URL. Only H, I and this version know the ShowUI URL edit; H and I
+ * ask for the URL with ETA there, this version for the map alone. The app's
  * patch on disk is the one the last of H (earlier_patcher.js) writes; I and
  * this version write none.
  *
@@ -131,6 +133,12 @@ function group(v) {
 var SITES_DECIDE = '0.14.3';
 /* The first release that reads a v 2 record (inmem.js readRecord). */
 var READS_V2 = '0.14.19';
+/* The first release whose plan lays this version's patch (PLAN_PATCH: its
+ * safe area and the ShowUI URL asking for the map alone). */
+var PLANS_MAP_ALONE = '0.15.0';
+/* The first release that reads a v 3 record (inmem.js readRecord), whose
+ * preload library applies the plan's redirect (preload/wocpatch.c). */
+var READS_V3 = '0.14.20';
 /* The first release whose patchers use none of a known build's shipped
  * bytes at its sites to decide: the locator's checks alone (part 6b). */
 var LOCATOR_DECIDES = '0.14.7';
@@ -263,16 +271,32 @@ function inmemKind(d) {
     var r = cp.spawnSync(process.execPath, ['-e', 'console.log(String(require(process.argv[1]).kind("carplay")))', path.join(d || NEW, 'inmem.js')], { encoding: 'utf8', env: IENV });
     return (r.stdout || '').trim();
 }
+/* A release's plan with the arguments its patchd gives (the coding image
+ * by --coding); this version's with patchd's, which name no coding. */
 function makePlan(d) {
-    var r = cp.spawnSync(process.execPath, ['-e', 'require(process.argv[1]).makePlan("carplay", ["--panel", "high", "--coding", process.argv[2]].concat(process.argv[3] ? ["--unproven"] : []), 60000, function (e) { console.log(e ? "ERR " + e.message : "OK"); })',
-        path.join(d || NEW, 'inmem.js'), car.CODING, BIN ? '' : '1'], { encoding: 'utf8', env: IENV });
+    var args = d && d !== NEW ? ['--panel', 'high', '--coding', car.CODING] : ['--panel', 'high'];
+    var r = cp.spawnSync(process.execPath, ['-e', 'require(process.argv[1]).makePlan("carplay", JSON.parse(process.argv[2]).concat(process.argv[3] ? ["--unproven"] : []), 60000, function (e) { console.log(e ? "ERR " + e.message : "OK"); })',
+        path.join(d || NEW, 'inmem.js'), JSON.stringify(args), BIN ? '' : '1'], { encoding: 'utf8', env: IENV });
     return (r.stdout || '').trim();
+}
+/* This version's plan turned into one still to make (inmem.js planFailed,
+ * as a car software update or a failed plan leaves it), with its own
+ * arguments, then planned again by the boot recovery in folder d
+ * (retryPlan, the watcher's try): 'planned', 'not planned', or 'none' for
+ * a release without it. */
+function replanBy(d) {
+    cp.spawnSync(process.execPath, ['-e', 'var i = require(process.argv[1]), r = i.readRecord("carplay"); i.planFailed("carplay", r.args, "planned again by a release");',
+        path.join(NEW, 'inmem.js')], { encoding: 'utf8', env: IENV });
+    var r = cp.spawnSync(process.execPath, ['-e', 'var r = require(process.argv[1]); if (!r.retryPlan) { console.log("none"); process.exit(0); } ' +
+        'r.retryPlan("carplay", function (p) { console.log(p ? "planned" : "not planned"); process.exit(0); }, 0, 60000, true);',
+        path.join(d, 'recovery.js')], { encoding: 'utf8', env: IENV, timeout: 120000 });
+    return (r.stdout || '').trim().split('\n').pop() || ((r.stderr || '').trim().slice(-200));
 }
 function readPlan() { try { return fs.readFileSync(path.join(SD, 'inmem-carplay.plan'), 'utf8'); } catch (e) { return null; } }
 /* This version's plan of the app's patch made while the coding cannot be read, and its record's v. */
 function makePlanUnreadable() {
     var r = cp.spawnSync(process.execPath, ['-e', 'require(process.argv[1]).makePlan("carplay", ["--panel", "high", "--coding", process.argv[2]], 60000, function (e) { console.log(e ? "ERR " + e.message : "OK"); })',
-        path.join(NEW, 'inmem.js'), path.join(W, 'no-coding')], { encoding: 'utf8', env: IENV });
+        path.join(NEW, 'inmem.js'), path.join(W, 'no-coding')], { encoding: 'utf8', env: Object.assign({}, IENV, { WOC_KOMBI: path.join(W, 'no-coding') }) });
     var v = null;
     try { v = JSON.parse(fs.readFileSync(path.join(SD, 'inmem-carplay.json'), 'utf8')).v; } catch (e) {}
     return ((r.stdout || '').trim() || (r.stderr || '').trim().slice(-200)) + ' v' + v;
@@ -312,11 +336,22 @@ var APP_PATCH = snapshot();
 /* The patch 0.10.4-0.10.5 wrote, as run on the car (carplay 22.28.3). */
 var CAR_PATCH_SHA = 'a241b0e9af9ac1eada5c5ebcf9fab06669a155376b0a5c70cd85f3c1459a88b5';
 if (BIN) ok('that patch is byte for byte the one 0.10.4-0.10.5 wrote', require('crypto').createHash('sha256').update(APP_PATCH['']).digest('hex') === CAR_PATCH_SHA);
+/* This version's plan of the app's patch laid over stock: that patch with
+ * this version's safe area (8x368 at 534,72) and the ShowUI URL asking for
+ * the map alone (PATCH.md, Edits 4 and 6). */
+var PLAN_PATCH = (function () {
+    var b = Buffer.from(APP_PATCH['']);
+    Buffer.from('0000000008000000', 'hex').copy(b, LOC.res.safe1);
+    Buffer.from('7001000016024800', 'hex').copy(b, LOC.res.safe2);
+    Buffer.from(SHOW.strBytes, 'hex').copy(b, SHOW.str);
+    return b;
+})();
 clear(); fs.writeFileSync(TGT, STOCK, { mode: 0o755 });
 (function () {
     var mp = makePlan(), laid = null;
     try { laid = require(path.join(NEW, 'carplay_patch.js')).overlay(STOCK, fs.readFileSync(path.join(SD, 'inmem-carplay.plan'), 'utf8')); } catch (e) { laid = { err: e.message }; }
-    ok('this version\'s plan of the app\'s patch laid over stock is that patch, carplay untouched', mp === 'OK' && !laid.err && laid.buf.equals(APP_PATCH['']) && holds() === 'stock',
+    ok('this version\'s plan of the app\'s patch laid over stock is that patch with its safe area and the ShowUI URL the map alone, carplay untouched',
+        mp === 'OK' && !laid.err && laid.buf.equals(PLAN_PATCH) && holds() === 'stock',
         mp + ' ' + (laid.err || ''));
     clearInmem();
 })();
@@ -412,7 +447,7 @@ function inMemRelease(v, d) {
     live = plannedBy(d) === 'planned' && live; r = uninstall(d); var unH = r.code ? 'refused-' + holds() : holds(), unKind = inmemKind(d);
     var laid = null;
     try { laid = require(path.join(d, 'carplay_patch.js')).overlay(STOCK, relPlan); } catch (e) { laid = { err: e.message }; }
-    var isApp = !!laid && !laid.err && laid.buf.equals(APP_PATCH['']);
+    var isApp = !!laid && !laid.err && laid.buf.equals(v === NEXT || cmp(v, PLANS_MAP_ALONE) >= 0 ? PLAN_PATCH : APP_PATCH['']);
     ok(v + ' (I) after this version\'s deactivate: its activate plans the app\'s patch in memory over stock carplay; its file restore, revert and removal leave carplay stock and the plan in place',
         up === 'planned' && isApp && live && relKind !== 'null' && recH === 'stock' && recKind !== 'null' && /stock$/.test(rmH) && rmKind !== 'null' && /stock$/.test(unH) && unKind !== 'null',
         [up, laid && laid.err || isApp, live, relKind, rec, recH, recKind, rmH, rmKind, unH, unKind].join(' '));
@@ -424,6 +459,15 @@ function inMemRelease(v, d) {
         live && ours === 'OK' && newKind !== 'null' && backKind !== 'null' &&
         nRecH === 'stock' && nRecKind !== 'null' && /stock$/.test(nRmH) && nRmKind !== 'null' && nUp === 'planned',
         [live, ours, newKind, backKind, rec, nRecH, nRecKind, nRmH, nRmKind, nUp].join(' '));
+    /* This version's plan, whose arguments name no coding, still to make:
+     * the release's boot recovery plans it again, its patcher reading the
+     * coding image as ever. */
+    clearInmem();
+    var argsNew = makePlan() === 'OK' ? JSON.parse(fs.readFileSync(path.join(SD, 'inmem-carplay.json'), 'utf8')).args : null;
+    var replanned = replanBy(d), afterKind = inmemKind(d);
+    if (replanned !== 'none') ok(v + ' (I) over this version\'s plan still to make, its arguments naming no coding: its boot recovery plans it again',
+        JSON.stringify(argsNew) === JSON.stringify(['--panel', 'high'].concat(BIN ? [] : ['--unproven'])) && replanned === 'planned' && afterKind !== 'null',
+        [JSON.stringify(argsNew), replanned, afterKind].join(' '));
     /* This version's plan made while the coding could not be read (record
      * v 2): a release before READS_V2 reads no patch there, so it arms
      * nothing; this version and the releases from READS_V2 on read it. */
@@ -485,7 +529,7 @@ REPS.forEach(function (p) { unit(function () {
  * every release from D on a crash loop ends stock. */
 (function () {
     function form(n) { return REF.forms.filter(function (f) { return f.name === n; })[0]; }
-    var call = Buffer.from(SHOW.callBytes, 'hex'), callStock = STOCK.slice(SHOW.call, SHOW.call + SHOW.callLen), str = Buffer.from(SHOW.strBytes, 'hex');
+    var call = Buffer.from(SHOW.callBytes, 'hex'), callStock = STOCK.slice(SHOW.call, SHOW.call + SHOW.callLen), str = Buffer.from(SHOW.strEtaBytes, 'hex');
     var CUT = [['current', null], [null, 'current'], ['eta', 'current'], ['current', 'eta'], ['eta', null], [null, 'eta']].map(function (c) {
         return ['map URL cut short (log string ' + (c[0] || 'stock') + ', lea ' + (c[1] || 'stock') + ')', function (b) {
             STOCK.copy(b, REF.slot, REF.slot, REF.slot + REF.len); STOCK.copy(b, REF.lea, REF.lea, REF.lea + 7);
@@ -858,11 +902,14 @@ var AAPD_BIN = process.env.AAPD_BIN || '', AAPD_CONF = process.env.AAPD_CONF || 
             live && newKind !== 'null' && nRecH === 'stock' && nRecKind !== 'null' && /stock$/.test(nRmH) && nRmKind !== 'null' && nUp === 'planned',
             [live, newKind, rec, nRecH, nRecKind, nRmH, nRmKind, nUp].join(' | '));
         live = fresh(); var backKind = aKind(d), lUp = aActivate(d), lKind = aKind();
-        /* This version's record is v 3 (its plan redirects aapd.conf, which
-         * only this version's library applies): the release reads no patch
-         * there, so it arms nothing, and its activate plans its own. */
-        ok(v + ' over this version\'s Android Auto patch in memory: its record v 3, which it reads as no patch; its activate plans again over stock files, which this version reads as its patch',
-            live && (v === NEXT ? backKind !== 'null' : backKind === 'null') && lUp === 'planned' && lKind !== 'null', [live, backKind, lUp, lKind].join(' | '));
+        /* This version's record is v 3 (its plan redirects aapd.conf): a
+         * release before READS_V3, whose library applies no redirect, reads
+         * no patch there, so it arms nothing; a release from READS_V3 on
+         * reads it as its own. Either one's activate plans its own. */
+        var readsV3 = v === NEXT || cmp(v, READS_V3) >= 0;
+        ok(v + ' over this version\'s Android Auto patch in memory: its record v 3, which it reads ' + (readsV3 ? 'as its patch' : 'as no patch') +
+            '; its activate plans again over stock files, which this version reads as its patch',
+            live && (readsV3 ? backKind !== 'null' : backKind === 'null') && lUp === 'planned' && lKind !== 'null', [live, backKind, lUp, lKind].join(' | '));
         /* This version's plan for a build without the ready start's site
          * (its record v 3 too): the release reads no patch there, so its
          * boot recovery arms nothing and aapd runs as it ships; this version
@@ -875,6 +922,8 @@ var AAPD_BIN = process.env.AAPD_BIN || '', AAPD_CONF = process.env.AAPD_CONF || 
         var nrPlan = aPlan(), nrNew = aKind(), nrRel = aKind(d), nrV = null;
         try { nrV = JSON.parse(fs.readFileSync(path.join(SD, 'inmem-aapd.json'), 'utf8')).v; } catch (e) {}
         if (v === NEXT) ok(v + ' (this version) plans Android Auto for a build without the ready start, record v 3, and reads it', nrPlan === 'OK' && nrV === 3 && nrRel !== 'null', [nrPlan, nrV, nrRel].join(' | '));
+        else if (cmp(v, READS_V3) >= 0) ok(v + ' over this version\'s Android Auto plan of a build without the ready start: record v 3, which it and this version read',
+            nrPlan === 'OK' && nrV === 3 && nrNew !== 'null' && nrRel !== 'null', [nrPlan, nrV, nrNew, nrRel].join(' | '));
         else ok(v + ' over this version\'s Android Auto plan of a build without the ready start: record v 3, which it reads as no patch, so it arms nothing; this version reads it',
             nrPlan === 'OK' && nrV === 3 && nrNew !== 'null' && nrRel === 'null', [nrPlan, nrV, nrNew, nrRel].join(' | '));
         aClear(); aClearInmem();

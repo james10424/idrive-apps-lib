@@ -21,8 +21,6 @@
  *       restart-record-<n>-<boot id>-<recmgr|crashhandler>.xml
  *                          the restart records the carplay boot step kept
  *                          (recovery.js keepRestartRecords)
- *       coding.txt         the cluster coding's KI_KOMBI_VARIANT, the number
- *                          only (aapd_patch.js readCoding)
  *       deploy.txt         the deploy tool's version; each tool installed
  *                          (/var/opt/<id>/current/component.json: id, kind,
  *                          version); and from the deploy tool's state.json
@@ -52,10 +50,27 @@
  *                          the crash handler and the kernel keep of crashes
  *                          (DUMPS, two levels deep, at most ENTRIES each),
  *                          never their contents
+ *       coding.txt         the cluster the car is coded with, the name the
+ *                          firmware's provider gives it (coding.js), from
+ *                          /run/variant/kombi, which only root and the
+ *                          provider read
  *       aapd-crashes.txt   of the crash handler's records of aapd's newest
  *                          CONTEXTS crashes, where it crashed: signal,
  *                          kernel stack, executable mappings, crash ids and
  *                          summary (aapdCrashesText)
+ *
+ *   node logs_extra.js kombi-net <dir>
+ *       kombi-net.txt, when Save logs makes the archive: the head unit's link
+ *       to the cluster (KOMBI), whose display service the map needs
+ *       (kombiNet): strongSwan's IPsec associations (ipsec statusall) and
+ *       its journal, the kernel's IPsec counters, the head unit's TCP and UDP
+ *       sockets to it, vsomeipd's journal lines about services coming and
+ *       going, and last a ping of it. Each command only reads, with fixed
+ *       arguments, no shell, and is killed after NET_MS; SPIs, long hex runs
+ *       and hex dumps are left out. Run as root it collects them itself;
+ *       otherwise patchd (root) does, asked on its logs socket within
+ *       KOMBI_MS; what went wrong when it did not answer. The cluster's fault
+ *       codes are not read: that takes diagnostic requests to the cluster.
  *
  *   node logs_extra.js patchd <dir>
  *       patchd-logs.json: patchd's carplay, marker and AVB lines, its DLT
@@ -107,13 +122,28 @@ var SQLITE_MS = 2000;
 var SIN = '/var/opt/public/sin';
 var PATCHD_SOCK = process.env.WOC_PATCH_LOGS_SOCK || '/dev/shm/waze-on-cluster/patch-logs.sock';
 var PATCHD_MS = 3000;
+var KOMBI_MS = Number(process.env.WOC_KOMBI_MS) || 45000;
 var PATCHD_MAX = 8 * 1024 * 1024;
 var INCIDENTS = 2000;
 var SCRUB_MS = Number(process.env.WOC_SCRUB_MS) || 60000;
 var SCRUB_FILE_MAX = 8 * 1024 * 1024;
 var CODING = '/dev/shm/rawcodingdata';
+var KOMBI = require('./coding.js').KOMBI_DIR;
 var CONTEXTS = 3;
 var CONTEXT_MAX = 4 * 1024 * 1024;
+/* The cluster on the car's internal network, and the tools of the head
+ * unit's firmware (BusyBox ping and netstat; strongSwan's stroke, which
+ * its ipsec script runs for statusall). */
+var KOMBI_ADDR = process.env.WOC_KOMBI_ADDR || '160.48.199.96';
+var NET_TOOLS = {
+    ping: process.env.WOC_PING || '/bin/ping',
+    stroke: process.env.WOC_STROKE || '/usr/libexec/ipsec/stroke',
+    netstat: process.env.WOC_NETSTAT || '/bin/netstat',
+    journalctl: process.env.WOC_JOURNALCTL || '/bin/journalctl'
+};
+var NET_MS = Number(process.env.WOC_NET_MS) || 5000;
+var NET_LINES = 60;
+var NET_JOURNAL_MAX = 2 * 1024 * 1024;
 var DUMPS = [SIN + '/crashhandler/coredumps', SIN + '/crashhandler/gpu_hangs', SIN + '/gcd', SIN + '/dlt-cdh', '/var/opt/kerneldump'];
 
 function r(p) { return ROOT + p; }
@@ -178,11 +208,6 @@ function str(v) { return typeof v === 'string' || typeof v === 'number' ? String
 
 /* ---- report ---------------------------------------------------------------- */
 
-function codingText() {
-    var cd = require('./coding.js').readCoding(r(CODING));
-    return (cd.err ? 'unreadable (' + cd.err + ')' : 'KI_KOMBI_VARIANT ' + cd.variant) + '\n';
-}
-
 function deployText() {
     var out = [], varOpt = r('/var/opt'), v = null;
     try { v = fs.readlinkSync(path.join(varOpt, 'mgu-deploy', 'current')); } catch (e) { /* not installed */ }
@@ -229,12 +254,16 @@ function report(dir) {
         ['inmem-aapd.json', fileText(r('/var/opt/waze-on-cluster/inmem-aapd.json'))],
         ['inmem-carplay-result.json', fileText(r('/run/woc-preload/carplay.result'))],
         ['inmem-aapd-result.json', fileText(r('/run/woc-preload/aapd.result'))],
-        ['coding.txt', codingText],
         ['deploy.txt', deployText],
     ].concat(names.map(function (n) { return ['restart-record-' + n, fileText(path.join(records, n))]; })));
 }
 
 /* ---- snapshot -------------------------------------------------------------- */
+
+function codingText() {
+    var coding = require('./coding.js');
+    return coding.statusText(coding.readCoding(r(KOMBI))) + '\n';
+}
 
 function crashesText() {
     var db = r(SIN + '/recmgr/recmgr_stats.db'), st;
@@ -312,10 +341,110 @@ function contextParts(src) {
     return out.join('\n') + (src.more ? '(cut at ' + CONTEXT_MAX + ' bytes)\n' : '');
 }
 
+/* IPsec SPIs (8 or 16 hex digits with _i, _o or _r, or after "SPI"), hex
+ * runs of 16 or more digits and lines holding a hex dump: left out. */
+function hideKeys(text) {
+    return text.split('\n').filter(function (l) { return !/(^|\s)[0-9a-f]+:(\s+[0-9a-f]{2}){4,}/i.test(l); }).join('\n')
+        .replace(/\b[0-9a-f]{8}(?:[0-9a-f]{8})?_[ior]\b\*?/gi, '<spi>')
+        .replace(/\b(SPIs?\b[\s:=]*)(?:0x)?[0-9a-f]{8}(?:[0-9a-f]{8})?\b/gi, '$1<spi>')
+        .replace(/(0x)?[0-9a-f]{16,}/gi, '<hex>');
+}
+
+/* A /proc file, which says it is empty: read until its end, at most CAP. */
+function procText(file) {
+    var fd;
+    try { fd = fs.openSync(file, 'r'); } catch (e) { return '(' + e.code + ')\n'; }
+    try {
+        var b = Buffer.alloc(CAP), n = 0, k;
+        while (n < CAP && (k = fs.readSync(fd, b, n, CAP - n, null)) > 0) n += k;
+        return n ? b.slice(0, n).toString('utf8') : '(empty)\n';
+    } catch (e) {
+        return '(' + (e.code || e.message) + ')\n';
+    } finally { fs.closeSync(fd); }
+}
+
+/* The last n lines of a tool's output that match re, then how it ended. */
+function lastLines(r, re, n) {
+    var lines = r.out.split('\n').filter(function (l) { return re.test(l); });
+    return (lines.length > n ? '(the last ' + n + ' of ' + lines.length + ')\n' : '') +
+        (lines.length ? lines.slice(-n).join('\n') + '\n' : '(none)\n') + r.note;
+}
+
+/* A tool's output (stdout and stderr), killed after ms, at most max bytes
+ * (more: none), to cb({out, note}); note: how it ended when not with exit
+ * 0. Returns the child, so the caller can kill it. */
+function runTool(tool, args, ms, max, cb) {
+    return cp.execFile(tool, args, { cwd: '/', encoding: 'utf8', timeout: ms, killSignal: 'SIGKILL', maxBuffer: max || 4 * CAP },
+        function (err, stdout, stderr) {
+            var out = String(stdout || '') + String(stderr || '');
+            if (!err) return cb({ out: out, note: '' });
+            if (/maxBuffer/.test(err.message)) return cb({ out: '', note: '(' + tool + ': more than ' + (max || 4 * CAP) + ' bytes)\n' });
+            if (typeof err.code === 'number') return cb({ out: out, note: '(exit ' + err.code + ')\n' });
+            if (err.code) return cb({ out: '', note: '(' + tool + ': ' + err.code + ')\n' });
+            if (err.killed) return cb({ out: '', note: '(killed after ' + ms + ' ms)\n' });
+            cb({ out: out, note: '(' + (err.signal || err.message) + ')\n' });
+        });
+}
+
+function toolText(r) {
+    return (r.out || (r.note ? '' : '(no output)\n')) + r.note;
+}
+
+/* kombi-net.txt's text to cb(text): the commands one after another, the
+ * ping last (its packets may make strongSwan set up an association).
+ * Returns abort(), which kills the command under way and ends it with
+ * cb(null). */
+function kombiNet(cb) {
+    var t = NET_TOOLS, at = KOMBI_ADDR, out = [], child = null, over = false;
+    var re = new RegExp('(^|\\s)' + escapeRe(at) + ':');
+    var journal = ['-b', '-q', '-o', 'short-precise', '--no-pager', '-n'];
+    var steps = [
+        ['-- IPsec associations (ipsec statusall; SPIs left out)',
+            function (k) { return runTool(t.stroke, ['statusall'], NET_MS, 0, function (r) { k(hideKeys(toolText(r))); }); }],
+        ['-- strongSwan\'s journal, this boot (the last ' + NET_LINES + ' lines; SPIs left out)',
+            function (k) {
+                return runTool(t.journalctl, journal.concat([String(NET_LINES), '-u', 'strongswan', '-u', 'ipseccontroller']), NET_MS, 0,
+                    function (r) { k(hideKeys(lastLines(r, /\S/, NET_LINES))); });
+            }],
+        ['-- the kernel\'s IPsec counters (/proc/net/xfrm_stat)',
+            function (k) { k(procText(r('/proc/net/xfrm_stat'))); return null; }],
+        ['-- the head unit\'s TCP and UDP sockets to ' + at + ' (netstat -tun)',
+            function (k) { return runTool(t.netstat, ['-tun'], NET_MS, 0, function (r) { k(lastLines(r, re, NET_LINES)); }); }],
+        ['-- vsomeipd\'s journal, this boot: services coming and going (the last ' + NET_LINES + ')',
+            function (k) {
+                return runTool(t.journalctl, journal.concat(['3000', '-u', 'vsomeipd']), NET_MS, NET_JOURNAL_MAX,
+                    function (r) { k(lastLines(r, /availab|offer|subscri/i, NET_LINES)); });
+            }],
+        ['-- ping ' + at + ' (2, at most 2 s)',
+            function (k) { return runTool(t.ping, ['-c', '2', '-w', '2', at], NET_MS, 0, function (r) { k(toolText(r)); }); }],
+    ];
+    function next(i) {
+        if (over) return;
+        if (i === steps.length) { over = true; return cb(out.join('\n')); }
+        out.push(steps[i][0]);
+        var done = false;
+        var started = steps[i][1](function (text) {
+            done = true;
+            child = null;
+            out.push(text);
+            next(i + 1);
+        });
+        if (!done) child = started;   /* a step done at once has started the next one's child */
+    }
+    next(0);
+    return function abort() {
+        if (over) return;
+        over = true;
+        if (child) try { child.kill('SIGKILL'); } catch (e) { /* gone */ }
+        cb(null);
+    };
+}
+
 function snapshot(dir) {
     writeParts(dir, [
         ['restartInfo-recmgr.xml', fileText(r(SIN + '/recmgr/restartInfo.xml'))],
         ['restartInfo-crashhandler.xml', fileText(r(SIN + '/crashhandler/restartInfo.xml'))],
+        ['coding.txt', codingText],
         ['recmgr-crashes.txt', crashesText],
         ['core-dumps.txt', dumpsText],
         ['aapd-crashes.txt', aapdCrashesText],
@@ -367,6 +496,40 @@ function patchdLogs(sock, file, ms, cb) {
     });
     c.on('error', function (e) { finish('patchd: ' + (e.code || e.message)); });
     c.on('close', function () { finish('patchd closed without an answer'); });
+}
+
+/* kombi-net.txt into dir (kombiNet, above), then cb(): collected here as
+ * root, otherwise asked of patchd on sock within ms. */
+function kombiNetFile(dir, sock, ms, cb) {
+    function write(text) {
+        try { put(dir, 'kombi-net.txt', text); } catch (e) { /* the archive goes on without it */ }
+        cb();
+    }
+    if (process.getuid && process.getuid() === 0) return kombiNet(write);
+    var buf = '', done = false, c = net.connect(sock);
+    function finish(text) {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        c.destroy();
+        write(text);
+    }
+    var timer = setTimeout(function () { finish('(patchd did not answer in ' + ms + ' ms)\n'); }, ms);
+    c.setEncoding('utf8');
+    c.on('connect', function () { c.write(JSON.stringify({ cmd: 'kombi-net' }) + '\n'); });
+    c.on('data', function (d) {
+        buf += d;
+        if (buf.length > PATCHD_MAX) return finish('(patchd\'s answer past ' + PATCHD_MAX + ' bytes)\n');
+        var i;
+        while ((i = buf.indexOf('\n')) >= 0) {
+            var msg = null;
+            try { msg = JSON.parse(buf.slice(0, i)); } catch (e) { /* not a message */ }
+            buf = buf.slice(i + 1);
+            if (msg && msg.ev === 'kombi-net' && typeof msg.text === 'string') return finish(msg.text);
+        }
+    });
+    c.on('error', function (e) { finish('(patchd: ' + (e.code || e.message) + ')\n'); });
+    c.on('close', function () { finish('(patchd closed without an answer)\n'); });
 }
 
 /* ---- incidents --------------------------------------------------------------- */
@@ -583,14 +746,16 @@ if (require.main === module) {
     if (cmd === 'report' && dir) report(dir);
     else if (cmd === 'snapshot' && dir) snapshot(dir);
     else if (cmd === 'snapshot') snapshotInPlace();
+    else if (cmd === 'kombi-net' && dir) kombiNetFile(dir, PATCHD_SOCK, KOMBI_MS, function () {});
     else if (cmd === 'patchd' && dir) patchdLogs(PATCHD_SOCK, path.join(dir, 'patchd-logs.json'), PATCHD_MS, function (e) { if (e) process.exit(1); });
     else if (cmd === 'incidents' && dir) fs.writeFileSync(path.join(dir, 'incidents.txt'), incidentsText(dir, Date.now()), { mode: 0o640 });
     else if (cmd === 'scrub' && dir && process.argv[4]) scrubDir(dir, process.argv[4], SCRUB_MS);
     else {
-        process.stderr.write('usage: logs_extra.js report <dir> | snapshot [dir] | patchd <dir> | incidents <dir> | scrub <from> <to>\n');
+        process.stderr.write('usage: logs_extra.js report <dir> | snapshot [dir] | kombi-net <dir> | patchd <dir> | incidents <dir> | scrub <from> <to>\n');
         process.exit(2);
     }
 }
 
 module.exports = { scrub: scrub, readSource: readSource, redact: redact, report: report, snapshot: snapshot, CAP: CAP, ROWS: ROWS, ENTRIES: ENTRIES, SQLITE_MS: SQLITE_MS,
-    Scrubber: Scrubber, scrubDir: scrubDir, incidentsText: incidentsText, patchdLogs: patchdLogs, PATCHD_MS: PATCHD_MS };
+    Scrubber: Scrubber, scrubDir: scrubDir, incidentsText: incidentsText, patchdLogs: patchdLogs, PATCHD_MS: PATCHD_MS,
+    kombiNet: kombiNet };

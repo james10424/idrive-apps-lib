@@ -24,11 +24,14 @@
 # lines for them, the aapd patch's status (aapd_patch.js status: its build,
 # edits and backups, and the cluster coding), and what logs_extra.js reads:
 # the patch records, the aapd boot recovery's state, the restart records the
-# boot step kept, the cluster coding's
-# KI_KOMBI_VARIANT, the deploy tool's versions and state, and BMW's restart
-# records, recmgr's crash table and the list of kept core dumps (root's to
-# read: the logs service gets them from the snapshot its firewall unit takes
-# as root, in SNAPSHOT; run by root, it takes them itself),
+# boot step kept, the deploy tool's versions and state, and the cluster the
+# car is coded with, BMW's restart records, recmgr's crash table and the
+# list of kept core dumps (root's to read: the logs service gets them from
+# the snapshot its firewall unit takes as root, in SNAPSHOT; run by root, it
+# takes them itself), kombi-net.txt, the head unit's link to the cluster as
+# it is now: its IPsec associations and counters, the sockets to it,
+# vsomeipd's lines about its services and a ping of it (patchd collects it
+# as root; run by root, it collects it itself),
 # patchd-logs.json: patchd's carplay, marker and AVB lines and its DLT
 # reader's health, and incidents.txt: the tools' INCIDENT lines with the
 # boots and this export, oldest first (logs_extra.js).
@@ -108,9 +111,16 @@ NODE=$(command -v node || echo /usr/bin/node)
 if [ -f "$HERE/carplay_patch.js" ]; then
     "$NODE" "$HERE/carplay_patch.js" probe > "$DIR/carplay-probe.txt" 2>&1
 fi
+AAPD=${WOC_AAPD:-/usr/bin/aapd}
 if [ -f "$HERE/aapd_patch.js" ]; then
-    "$NODE" "$HERE/aapd_patch.js" status > "$DIR/aapd-status.txt" 2>&1
-    "$NODE" "$HERE/aapd_patch.js" probe > "$DIR/aapd-probe.txt" 2>&1
+    if [ "$(id -u 2>/dev/null)" = 0 ]; then
+        "$NODE" "$HERE/aapd_patch.js" status --target "$AAPD" --kombi "$ROOT/run/variant/kombi" > "$DIR/aapd-status.txt" 2>&1
+    else
+        # /run/variant/kombi is root's and the provider's: the cluster as
+        # the root snapshot read it (coding.txt)
+        "$NODE" "$HERE/aapd_patch.js" status --target "$AAPD" --coding-from "$SNAPSHOT/coding.txt" > "$DIR/aapd-status.txt" 2>&1
+    fi
+    "$NODE" "$HERE/aapd_patch.js" probe --target "$AAPD" > "$DIR/aapd-probe.txt" 2>&1
 fi
 if [ -f "$HERE/logs_extra.js" ]; then
     "$NODE" "$HERE/logs_extra.js" report "$DIR" > /dev/null 2>&1
@@ -122,6 +132,7 @@ if [ -f "$HERE/logs_extra.js" ]; then
         done
     fi
     "$NODE" "$HERE/logs_extra.js" patchd "$DIR" > /dev/null 2>&1
+    "$NODE" "$HERE/logs_extra.js" kombi-net "$DIR" > /dev/null 2>&1
 fi
 
 ls -l /var/opt/cluster-render /var/opt/waze-on-cluster /var/opt/waze-on-cluster/journal /var/opt/waze-on-cluster/saved \

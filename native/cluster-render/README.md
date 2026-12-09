@@ -82,7 +82,39 @@ A **target** is one slot with one scene. On iDrive 7:
 |---|---|---|---|
 | `map` | 0x100 | 1088x480 | the central map area, under the gauges |
 | `panel` | 0x203 | 1920x720 | the whole cluster, over the gauges |
-| `hud` | 0x323 | 800x480 | the head-up display |
+| `hud` | 0x323, or 0x373 | 800x480, or 480x240 | the head-up display |
+
+**The HUD.** The F Series HUD (seen on a 1 Series F40) is slot 0x373,
+480x240, its pop-ups in 0x371 and 0x372. The KOMBI lists the slots of both
+HUDs, enabled (status 1 or 2) for the HUD the car has and disabled (status
+0) for the other. With `hud_slot = auto`, the default, `hud` starts on 0x323
+and moves to 0x373 for the rest of the run once the slot table has reported
+0x373 enabled and 0x323 disabled or not listed for 10 s on end. A report of
+0x323 enabled first, or `hud` shown there, keeps it on 0x323 for the run
+(logged once: `target hud: stays in slot 0x323 for the rest of the process,
+no move to 0x373: ...`), so it never moves back and forth, and a standard
+HUD's car is as before. When it moves:
+
+- the log has `target hud: moves to its alternate slot 0x373, 480x240, yield
+  slots 0x371,0x372, ...` once, and `client N (...): closed: target hud is
+  480x240 in slot 0x373 now` for each client with anything on `hud`, or
+  with nothing yet after its hello;
+- those clients connect again, and their `hello` says `hud:480x240`. Lay
+  out from the hello's size after every hello;
+- the status's target line reads `target hud: slot 0x373 scene 0x1000400
+  480x240: ... (auto: moved from 0x323)`. Before the move it ends in
+  `(auto: 0x373 480x240 once the slot table has it enabled and 0x323 not)`,
+  and that goes once 0x323 is reported enabled. The slot lines (`slot 0x373
+  status 1: ...`) show what the KOMBI reports.
+
+What is set in the local conf is taken as it is, with no move: a
+`hud_size` or `hud_yield_slots` of other values than 800x480 and
+0x321,0x322 keep `hud` on 0x323 as before `auto`, `hud_slot = 0x373`, `hud_size =
+480x240` and
+`hud_yield_slots = 0x371,0x372` force the F Series HUD, and `hud_slot =
+0x323` the standard one. `hud` takes no other slot. `hud_slot = auto` need
+not be in the local conf (it is the default); there, a cluster-render from
+before it would leave the HUD out.
 
 iDrive 8's targets are in "iDrive 8". The service's `hello` event names the
 targets and their sizes.
@@ -133,10 +165,17 @@ Every client's layers on a target are drawn in that target's scene.
   heartbeats. If the stock map still shows first, `map` takes over from it
   at once, then on its usual steps.
 - **The HUD** and **giving way.** `hud` gives way while the stock HMI shows its lists on the
-  HUD (the media source list, playlists, recent calls), and comes back
-  `hud_yield_ms` (1500) after they go; never for route guidance. A layer
-  with `yield` 0 keeps it shown over them. `hud_yield_slots = 0x321,0x322`
-  also gives way to calls and other pop-ups.
+  HUD (0x322: the media source list, playlists, recent calls) or its
+  pop-ups (0x321: calls, apps' pop-ups such as Traffic Camera Information,
+  the xOffroad and M Drift widgets), and comes back `hud_yield_ms` (1500)
+  after they go; never for route guidance. A layer with `yield` 0 keeps it
+  shown over them. On the standard HUD, `hud_yield_slots = 0x322` gives way
+  to the lists alone (it keeps `hud` on 0x323, "The HUD").
+  `map` gives way the same way
+  while the cluster shows BMW's assisted driving view (slot 0x111), as the
+  stock map does, and comes back `map_yield_ms` (1500) after it goes;
+  `map_yield_slots =` (empty) in the local conf keeps it shown under the
+  view.
 - **Guide hold** (iDrive 7, `guide_hold = 1`, the default). While `map` is
   shown and the stock HMI's CarPlay turn box (content 0x01000310) is in its
   slot (0x105 or 0x103, found by itself with `guide_slots = auto`), the
@@ -161,9 +200,19 @@ Every client's layers on a target are drawn in that target's scene.
   at once.
 - **Stalled fetches** (iDrive 7). A fetch the KOMBI accepts and does not
   complete within 5 s, or a request after one that gets no answer, is asked
-  for again on the retry steps. From the second in a row the scene is published again, and every third in a row
+  for again on the retry steps. So is a fetch the KOMBI keeps failing while
+  it holds none of the service's other scenes, as after the KOMBI restarts
+  with the head unit. From the second in a row the scene is published again, and every third in a row
   the service reconnects to RAMSES, at most once a minute. Each is logged
   as an `INCIDENT` line.
+- **Hidden map area** (iDrive 7). The KOMBI hides the map's area whenever
+  a content it remembers in that slot is unmapped, even while ours is
+  shown there: after a head-unit boot, a navigation map the HMI asks for
+  before it is ready fails to load, its unmap hides the area, and the map
+  shows black while the KOMBI still reports it shown. When content that
+  is not ours is unmapped within 60 s of a failed fetch (and not fetched
+  since) and the shown map's slot lists it, the map is unmapped and mapped again (no
+  fetch), which shows the area again; logged as `INCIDENT` lines.
 
 ### Upload budget
 
@@ -184,7 +233,7 @@ within one budget (`src/governor.h`, `kit/upload_pacer.h`):
   it (each with a target shown 10 min in all and no removal) the next drive
   tries one step higher, and keeps it if that drive is clean; a removal
   there keeps the old ceiling and starts the count over. A firmware update
-  or another KOMBI variant forgets it. `upload_kb_per_s` set in the local
+  forgets it. `upload_kb_per_s` set in the local
   conf is the ceiling, and the remembered one is not used.
 - **What the log keeps.** One `INCIDENT` line each time a shown target is
   lost (why, the cap and ceiling, how long it was shown) and when it is
@@ -214,9 +263,9 @@ within one budget (`src/governor.h`, `kit/upload_pacer.h`):
   summary of the upload. In the car logs none of these rose reliably
   before a removal, so none steers the cap.
 - Within the cap the top layers write first. A video frame whose exact
-  write the budget cannot cover goes as packed 4x4 blocks (with
-  `pan_blocks`), the exact picture follows when the budget allows, and only
-  the newest frame waits.
+  write the budget cannot cover (on the HUD: while the cluster's writes
+  wait, below) goes as packed 4x4 blocks (with `pan_blocks`), the exact
+  picture follows when the budget allows, and only the newest frame waits.
 - **Always packed.** A video layer sent with `always_packed` 1 (optional,
   PROTOCOL.md; only to a service whose hello has `always_packed` 1) writes
   every update as packed 4x4 blocks, never the exact atlas, for about a
@@ -244,7 +293,10 @@ within one budget (`src/governor.h`, `kit/upload_pacer.h`):
 - **The HUD's share.** While `hud` has a layer, its layers and assets write
   from up to half of the budget, only as much as they spend; what the HUD
   leaves goes to the cluster. With the cluster idle the HUD gets the whole
-  cap. Together they never exceed it.
+  cap. Together they never exceed it. A new HUD video frame (with
+  `pan_blocks`) goes as packed blocks while the cluster's side of the budget
+  is in debt, and exact otherwise, so a moving map on both keeps the HUD at
+  its rate and leaves the cluster most of the cap.
 - Video tiles wholly covered by opaque layers drawn above them are not
   written while they stay hidden (`src/occlusion.h`). Opaque means a video,
   or an image where its pixels have alpha 255, drawn unturned, unanimated
@@ -371,6 +423,75 @@ holds its target until its whole rewrite goes.
   whose frames (or repeats) stop for `stall_ms` stops wanting its slot.
 - On SIGTERM every target is released.
 
+### Shader pacing
+
+On iDrive 7 the KOMBI's renderer runs under a watchdog that restarts the
+cluster and the HUD when one pass of its render loop takes 1.2 s. Uploads
+and scene changes are spread over its frames, but each app shader it has not
+had since its display service came up is compiled inside one pass, and
+compiled shaders stay until it restarts. Many new shaders at once (a theme
+of dozens of pieces, each with a shader of its own, or every scene mapped
+again after a restart) add up to one long pass. cluster-render therefore
+lets up to `shader_burst` (16) new shaders reach it at once, then one every
+`shader_pace_ms` (125 ms) across targets: an app with up to a burst of
+shaders of its own shows at once, and a layer or mesh part bringing one past
+that waits its turn (`a new shader waits its turn on the display`). A layer
+whose shaders the KOMBI already has goes at once. A new shader goes into a
+target's scene only while the KOMBI fetches it or has it; what goes in
+while it fetches counts against the burst until it has it, and if the fetch
+fails the layers that brought it wait their turn again for the next.
+When the display service goes away the scenes go too, and they are published
+again the same way. `shader_pace_ms = 0`: no pacing. Nothing is refused:
+pacing only spreads new shaders out. A single shader too costly to compile
+or draw is left to the loss guard, which counts a layer's paced arrival as
+its app's change.
+
+### Loss guard
+
+An app's layers too heavy for the KOMBI make it restart 1-3 s after they
+reach it (iDrive 7, seen on the car): the cluster and the HUD go dark, the
+display service (Dcsm2) goes away and comes back 8-60 s later, and the same
+layers are mapped again. The loss guard (`src/loss_guard.h`) keeps such an
+app off the display so the loop ends, while the other apps keep drawing:
+
+- **Suspects.** When the display service goes away, an app is a suspect
+  when, within `loss_guard_window_ms` (10 s) before it, a target it draws on
+  (a visible layer or a scene) was mapped (or fetched for a preload), or it
+  made a layer, asset, canvas or scene on a target asked for, or sent a
+  layer's first content. Every target is mapped again when the display
+  service comes back, so a loop always has suspects.
+- **Strikes.** The display service back within `loss_guard_ignition_ms` (2
+  min) is a strike against a lone suspect. With two or more suspects no one
+  is struck.
+- **One at a time.** After a loss with any suspect, the apps come back one
+  at a time: the first (fewest strikes, then the one connected first) keeps
+  its connection; every other app's connections close, so their layers leave
+  the scenes, and their reconnects are not answered until their turn. The
+  next app's turn comes once the one before has had its content on the
+  display (a visible layer or a scene shown, each target it wants shown, no
+  layer waiting for its first frame) longer than the window, or at the
+  latest after 30 s (20 s past the window when that is longer). A loss
+  meanwhile can strike only the app let in last, one let in before that
+  which made something within the window, or one whose turn ended before its
+  content was shown. Two of them in the window strike nobody; a second such
+  loss in a row strikes the one whose event came last before it (of two at
+  once, the one let in later), so the loop ends. A loss with no suspect (the
+  KOMBI restarting by itself) strikes nobody and leaves every app connected.
+- **Quarantine.** `loss_guard_strikes` (2) strikes within
+  `loss_guard_span_ms` (10 min) quarantine the app until the next ignition
+  cycle or service start: its connections close, and its reconnects get a
+  `quarantine` event with the reason in place of the hello, and nothing they
+  send reaches the display. One log line names the app and the timings;
+  `cluster-render status` lists strikes, quarantines and the apps waiting
+  their turn.
+- **Ignition cycle.** The display service away `loss_guard_ignition_ms` or
+  more, or the head unit asleep that long, forgets every strike, ends every
+  quarantine and lets every app back at once. What came before a sleep is
+  never a suspect.
+- Nothing is kept on disk. `loss_guard_window_ms = 0` or `loss_guard_strikes
+  = 0` turns the guard off. iDrive 8's DCSM never reports going away, so the
+  guard only acts on iDrive 7.
+
 ### Identity and packaging
 
 `hmi_5000` (the one uid allowed Dcsm2 and the RAMSES offers), participant
@@ -383,9 +504,13 @@ with it (`Conflicts=`). One systemd unit serves both generations: it runs
 
 ### Supported head units
 
-Every iDrive 7 and iDrive 8 head-unit variant. On a head unit whose variant
-cannot be read (a kernel command line with no `hwvariant=`, or two that
-disagree) the service draws nothing: it stays up holding only its socket, a
+Every iDrive 7 and iDrive 8 head-unit variant, on head-unit software with
+vsomeip 3 (`libvsomeip3.so.3` in `/usr/lib`, which `cluster-render-idrive7`
+links and `cluster-render-idrive8` loads through RAMSES 27's
+`libvsomeip.so.2`; 2019 software has only vsomeip 2). On a head unit whose
+variant cannot be read (a kernel command line with no `hwvariant=`, or two
+that disagree), or whose software has no `libvsomeip3.so.3`, the service
+draws nothing: it stays up holding only its socket, a
 status request gets `not supported on this car (head unit: ...)` and any
 other message an `error` event with that reason.
 
@@ -410,8 +535,8 @@ node release/tool_artifact.js native/cluster-render --out /tmp/kit   # runs make
 [`cluster-render.conf`](cluster-render.conf) lists every setting with its
 default: the generation (`auto`, `7` or `8`), the identity, the targets
 (slot, content class, scene id, size, linger; on iDrive 8 the `id8_` ones),
-the targets that take scene files, the guide hold, the upload budget and
-the tick. A unit's own settings go in
+the targets that take scene files, the guide hold, the upload budget,
+shader pacing, the loss guard and the tick. A unit's own settings go in
 `/var/opt/cluster-render/cluster-render.local.conf`, which updates keep;
 each key there replaces the shipped value, and `key += a,b` adds to a list.
 `-s key=value` on the command line overrides both. An error in the shipped
