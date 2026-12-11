@@ -45,6 +45,17 @@ void log_lines_since(uint64_t *seq, std::vector<std::string> *out);
  * to stderr only (as do lines past a full queue), and once kLogFileResume
  * bytes of budget have come back one line says how many were left out. */
 static const size_t kLogFileBytesPerS = 512;
+/* Lines logged on a thread while a LogFileUnmetered lives on it skip that
+ * budget, and are neither charged to it nor counted as left out, with room
+ * for kLogFileUnmeteredQueue of them queued: an anomaly's history (fork),
+ * rare and each line written once, goes to the file whole. */
+static const size_t kLogFileUnmeteredQueue = 8192;
+struct LogFileUnmetered {
+    LogFileUnmetered();
+    ~LogFileUnmetered();
+    LogFileUnmetered(const LogFileUnmetered &) = delete;
+    LogFileUnmetered &operator=(const LogFileUnmetered &) = delete;
+};
 static const size_t kLogFileBurst = 64 * 1024;
 static const size_t kLogFileResume = 4 * 1024;
 bool log_to_file(const std::string &path, size_t max_bytes, const char *name, const char *version);

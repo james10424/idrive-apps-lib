@@ -324,6 +324,8 @@ void Service::anomaly(const std::string &why, int64_t now_ms)
         measure(now_ms, false, &partial);
     std::vector<std::string> lines;
     trace_.dump(why, now_ms, second_ms_ >= 0 ? &partial : nullptr, &lines);
+    /* whole in the file, past its byte budget (log.h LogFileUnmetered) */
+    cld::LogFileUnmetered unmetered;
     for (const std::string &l : lines)
         log_info("%s", l.c_str());
 }

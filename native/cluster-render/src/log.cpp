@@ -31,6 +31,8 @@ int64_t (*log_file_clock)() = now_ms;
 namespace {
 const size_t BACKLOG = 60;
 const size_t FILE_QUEUE_MAX = 256;
+/* LogFileUnmetered's depth on this thread */
+thread_local int g_unmetered = 0;
 std::mutex lines_mutex;
 std::deque<std::string> lines;   /* the newest BACKLOG lines */
 uint64_t lines_total;            /* sequence number of the newest line */
@@ -182,6 +184,16 @@ struct FileWriter {
             if (budget_ms >= 0 && t > budget_ms)
                 budget = std::min((double)kLogFileBurst, budget + (double)(t - budget_ms) * kLogFileBytesPerS / 1000.0);
             budget_ms = t;
+            if (g_unmetered > 0) {
+                if (queue.size() >= FILE_QUEUE_MAX + kLogFileUnmeteredQueue) {
+                    left_lines++;
+                    left_bytes += line.size();
+                    return;
+                }
+                queue.push_back(std::move(line));
+                cv.notify_one();
+                return;
+            }
             std::string note;
             if (left_lines) {
                 char left[200];
@@ -365,4 +377,8 @@ void log_lines_since(uint64_t *seq, std::vector<std::string> *out)
     *seq = lines_total;
 }
 
+LogFileUnmetered::LogFileUnmetered() { g_unmetered++; }
+LogFileUnmetered::~LogFileUnmetered() { g_unmetered--; }
+
 }  // namespace cld
+

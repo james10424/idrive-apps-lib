@@ -345,9 +345,44 @@ int main()
     const long steady = file_size(flood_path) - before_steady;
     ok(("  a steady flood: within the budget, notes included (" + std::to_string(steady) + " bytes in 120 s)").c_str(),
        steady > 0 && steady <= (long)(120 * cld::kLogFileBytesPerS + cld::kLogFileBurst));
-    cld::log_file_clock = cld::now_ms;
     cld::log_to_file("", 0, "", "");
     unlink(flood_path.c_str());
+
+    /* An anomaly's history (fork): under LogFileUnmetered, 3000 lines of
+     * 100 bytes (300 KB, past the reserve and the queue) go in whole, after
+     * the budget is spent; the budget stays spent for the lines after. */
+    const std::string dump_path = std::string(dir) + "/dump.log";
+    ok("dump log opens", cld::log_to_file(dump_path, 4 * 1024 * 1024, "log_test", "1.0"));
+    for (int i = 0; i < 100; i++)
+        log_info("before %d %s", i, kb.c_str());
+    cld::log_flush_file();
+    const size_t before_dump = read_lines(dump_path).size();
+    const std::string hb(80, 'h');
+    {
+        cld::LogFileUnmetered unmetered;
+        for (int i = 0; i < 3000; i++)
+            log_info("history %04d %s", i, hb.c_str());
+    }
+    cld::log_flush_file();
+    l = read_lines(dump_path);
+    int history = 0;
+    bool in_order = true;
+    for (const std::string &line : l)
+        if (line.find("history ") != std::string::npos) {
+            char want[32];
+            std::snprintf(want, sizeof want, "history %04d ", history);
+            in_order = in_order && line.find(want) != std::string::npos;
+            history++;
+        }
+    ok(("a 300 KB history with the budget spent: every line, in order (" + std::to_string(history) + ")").c_str(),
+       history == 3000 && in_order && l.size() == before_dump + 3000);
+    log_info("after the history %s", kb.c_str());
+    cld::log_flush_file();
+    ok("  the next ordinary line still waits for the budget",
+       read_lines(dump_path).size() == before_dump + 3000);
+    cld::log_file_clock = cld::now_ms;
+    cld::log_to_file("", 0, "", "");
+    unlink(dump_path.c_str());
 
     unlink(path.c_str());
     unlink(old.c_str());

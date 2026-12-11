@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+An anomaly's history goes to the log file whole again: 0.9.5's limit of 512 bytes a second on the file left most of it out, the seconds before the cluster stopped answering included.
+
 ## 0.9.5
 
 Upstream's 0.8.22 to 0.9.4 in this fork: new shaders paced into the instrument cluster and a loss guard that keeps an app whose content keeps taking the display down off it until the next drive, recovery when the cluster fails every fetch after restarting, RAMSES's own lines in the log, and the cluster map shown again after a head-unit restart. The fork's own changes stay: its HUD scene id, cut-outs, 32 MiB of pixel memory, the anomaly history and video textures made again after a compressed one.

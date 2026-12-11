@@ -253,7 +253,8 @@ within one budget (`src/governor.h`, `kit/upload_pacer.h`):
   every client request, one line each, at most 3000. On an anomaly both
   go to the log at once, merged in the order they came, between a line
   `anomaly: <why>; the history of the last 60 s not yet written (N lines)
-  follows` and `anomaly: end of history`, the second under way last. Each
+  follows` and `anomaly: end of history`, the second under way last, whole in
+  the log file past its 512 bytes a second for other lines. Each
   line goes out once at most: a dump writes only what no earlier one
   wrote, and with nothing new it is the one line `anomaly: <why> (its
   history went out with the one before)`. An anomaly is a shown target
