@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.9.6
+
 An anomaly's history goes to the log file whole again: 0.9.5's limit of 512 bytes a second on the file left most of it out, the seconds before the cluster stopped answering included.
 
 ## 0.9.5
